@@ -5,452 +5,566 @@
 
 # Summary
 
-This RFC proposes a first-class, backend-independent architecture for heterogeneous computing in V. The goal is to let V programs use CPUs, GPUs, and other compute accelerators through explicit, predictable APIs without making a particular vendor SDK, compiler framework, or accelerator runtime mandatory for ordinary V programs.
+This RFC proposes an optional, backend-independent integration model for heterogeneous compute in V. V remains the host language: it discovers devices, owns and transfers resources, builds compute pipelines, submits work, and synchronizes execution through ordinary V APIs. Device programs are authored in dedicated shader languages and compiled by their own toolchains rather than by extending V syntax or adding a GPU-specific subset of the V language.
 
-The proposal has three related but distinct parts:
+The proposal defines two complementary shader frontends:
 
-1. **Host-side compute APIs** for discovering devices, managing device memory, transferring data, submitting work, and synchronizing execution.
-2. **A V-native device-kernel model** that allows explicitly marked V functions to be compiled for supported accelerator targets, subject to a documented device-compatible subset of V.
-3. **A separate tensor/graph execution model** for accelerators whose programming model is based on tensor operations and compiled computation graphs, including TPU-class systems.
+1. **RasmShader (`.rasm`)**: a small, statically typed, V-flavored shader language intended to be the approachable and portable default for common graphics and compute workloads. RasmShader is a frontend, not a new GPU backend. Its canonical lowering target is Slang, with direct lowering to a portable target such as WGSL allowed for a demonstrably equivalent subset.
+2. **Slang (`.slang`)**: an advanced, full-featured shader language and compiler path for users who need richer language features, specialized GPU capabilities, or direct control over target-specific compilation.
 
-The design deliberately separates the language-facing API, compiler representation, runtime, and target backends. It does not require the existing V compiler backend to be replaced, and it does not require LLVM or MLIR to become mandatory dependencies.
+Both frontends produce device artifacts plus versioned reflection metadata consumed by a V-side runtime. An optional project manifest, provisionally named `.vcompute`, describes shader sources, entry points, build variants, target profiles, and compiler settings. It is a build description, not another shader language.
 
-This RFC establishes architectural direction and constraints. It does not freeze the final syntax, public API, intermediate representation, or initial backend list. Those details should be resolved through review and implementation prototypes before stabilization.
+Tensor-graph accelerators such as TPU are explicitly separate from thread-oriented GPU kernels. They may later be integrated through a graph-oriented API and a representation/runtime such as StableHLO and OpenXLA, but they are not part of the initial GPU integration contract.
+
+The design must not require changes to ordinary V syntax, a V-native `gpu_kernel` declaration, a V-owned GPU IR, or mandatory dependencies on Slang, RasmShader, CUDA, LLVM, MLIR, or a vendor SDK. All accelerator tooling remains optional for ordinary V programs.
 
 # Motivation
 
-V is a general-purpose compiled language whose design emphasizes simplicity, predictable behavior, fast compilation, explicit control, and a small mandatory toolchain. Modern applications increasingly need to use accelerators for graphics-adjacent computation, scientific workloads, image and video processing, simulation, machine learning, and data processing.
+V programs can already call native libraries and foreign APIs. That is sufficient for using existing GPU runtimes, but it leaves application authors to assemble shader compilation, reflection, resource binding, device memory, queue submission, and synchronization conventions themselves. A coherent integration layer can improve the experience without turning V into a shader language or coupling the language to one accelerator vendor.
 
-Today, V programs can call native libraries and foreign APIs, but relying exclusively on bindings to CUDA, HIP, OpenCL, Vulkan, Metal, or vendor-specific libraries leaves several gaps:
+A design that embeds GPU kernels directly in V has significant costs:
 
-- There is no common V-level model for device discovery, buffers, queues, events, and explicit data transfers.
-- Writing a kernel requires switching to another language or maintaining generated source separately from the V program.
-- Backend-specific APIs make it difficult to share algorithms across hardware vendors.
-- Runtime behavior, memory ownership, synchronization, and error handling are not described by a coherent V-level contract.
-- Tensor accelerators such as TPUs do not map naturally to the same execution model as thread-oriented GPU kernels.
+- The V compiler would need a second execution model, device-specific type checking, a kernel call-graph checker, and one or more new device code generators.
+- A GPU kernel cannot use the full V runtime. A restricted V subset would have to be designed, documented, tested, and maintained across multiple backends.
+- Reusing V syntax would not remove the need to model GPU-specific resources, address spaces, workgroups, barriers, atomics, and target capabilities.
+- Adding a dedicated GPU IR would expand the compiler's scope even though mature shader languages and compilers already exist.
 
-The proposal aims to give V programmers a coherent way to express and execute accelerator work while preserving the characteristics that make V useful as a systems and application language.
+Dedicated shader languages have already solved much of this problem. Slang provides a modern shader language, compiler, target support, and reflection APIs. RasmShader proposes a smaller V-flavored surface that can lower to Slang, preserving Slang's downstream compiler ecosystem while providing a simpler entry point for common use cases.
+
+The V-side problem is therefore primarily one of **integration and contracts**, not inventing another shader backend:
+
+- How does a V build discover and invoke shader frontends?
+- How are shader entry points, resource layouts, parameter types, and target requirements communicated to V?
+- How does V validate host-side bindings against compiled shader metadata?
+- How are device buffers, queues, pipelines, events, and failures represented?
+- How can users select portable or target-specific functionality without pretending all devices have identical capabilities?
+- How can the feature remain optional and avoid changing the compilation path for programs that do not use it?
 
 ## Goals
 
-- Provide a coherent, explicit host API for heterogeneous devices.
-- Allow selected V functions to be compiled as device kernels without introducing a second general-purpose language.
-- Keep host code and device code in the same source-level language while clearly distinguishing their execution environments.
-- Define explicit device-memory ownership, data movement, launch, and synchronization semantics.
-- Support multiple backends through a capability-aware abstraction rather than a lowest-common-denominator design.
-- Keep accelerator toolchains and runtimes optional and isolated from ordinary V builds.
-- Leave room for tensor and graph execution models used by TPU and other specialized accelerators.
-- Preserve existing V program behavior and avoid mandatory changes to the default compiler pipeline.
+- Define an optional V-facing integration model for GPU compute workloads.
+- Keep V as the host language and avoid introducing GPU-specific declarations into ordinary V source files.
+- Support separate shader source files and external shader compilers.
+- Treat RasmShader and Slang as complementary frontends rather than competing backends.
+- Define a versioned, frontend-neutral reflection/metadata contract for host-side validation and pipeline creation.
+- Make device memory, transfers, dispatch, and synchronization explicit.
+- Allow multiple runtime backends while exposing their non-uniform capabilities honestly.
+- Prefer deterministic ahead-of-time shader compilation, without forbidding explicit runtime compilation where it is useful.
+- Keep shader compilers, GPU SDKs, and device runtimes optional and isolated from ordinary V builds.
+- Leave room for tensor/graph accelerators through a separate programming model.
 
 ## Non-goals
 
 This RFC does not propose:
 
-- Replacing CUDA, HIP, Vulkan, Metal, WebGPU, OpenCL, or other native APIs.
-- Guaranteeing identical performance or identical hardware capabilities across all backends.
-- Making every V feature available inside device kernels.
-- Automatically moving arbitrary V code or data between CPU and accelerators.
-- Making GPU or TPU support a mandatory dependency of the V compiler or standard library.
-- Requiring a single compiler framework such as LLVM or MLIR for all V targets.
-- Defining a complete machine-learning framework, neural-network library, or vendor-specific tensor compiler.
-- Requiring TPU support in the first implementation.
+- Adding a `gpu_kernel` attribute or another GPU-specific declaration to the V language.
+- Making V functions directly compilable as GPU kernels.
+- Defining a device-compatible subset of V.
+- Implementing a new shader language or a new GPU backend inside the V compiler.
+- Requiring Slang or RasmShader for projects that do not use shader programs.
+- Replacing Vulkan, WebGPU, CUDA, HIP, Metal, Direct3D, OpenCL, or their native APIs.
+- Guaranteeing identical features, performance, precision, or scheduling behavior across backends.
+- Defining a complete graphics/rendering API. Existing graphics libraries may use the same shader integration and runtime contracts.
+- Standardizing a machine-learning framework or a complete tensor operator set.
+- Requiring TPU, XLA, CUDA, HIP, LLVM, or MLIR support in the first implementation.
 
 # Guide-level explanation
 
-The intended user experience has two separate programming models that share common device and runtime concepts.
+## 1. The programming model
 
-## 1. Host-side device and execution API
+A V application contains ordinary V host code and separate shader source files. The host code owns application logic and controls when work is submitted. Shader files contain device entry points and device-side computation.
 
-Ordinary V code is responsible for selecting a device, allocating device memory, transferring data, submitting work, and deciding when results are needed. These operations should be explicit. The runtime must not silently copy arbitrary values between host and device memory.
+The initial supported source choices are:
 
-The following is illustrative API pseudocode. It communicates the intended model and is not a commitment to exact names or syntax:
+- `.rasm` for the simpler RasmShader frontend.
+- `.slang` for direct Slang authoring.
+
+The source language is selected by the file type or an explicit manifest declaration. The application does not need to know how the source is lowered internally. Both sources are compiled into target-specific artifacts and a common metadata format.
+
+A typical project might look like this:
+
+```text
+my_project/
+    v.mod
+    src/
+        main.v
+    compute/
+        project.vcompute
+        kernels/
+            vector_add.rasm
+            advanced_reduction.slang
+```
+
+The `.vcompute` manifest is optional. It is useful when a project has multiple shaders, entry points, targets, variants, or compiler options. A project with a single shader may be able to rely on V build configuration or an explicit source-loading API instead.
+
+## 2. Illustrative manifest
+
+The following is illustrative TOML. The exact filename, syntax, and field names are open for review; this RFC does not require a new general-purpose package manager or shader language.
+
+```toml
+version = 1
+
+[compute]
+default_frontend = "rasm"
+
+[[program]]
+name = "vector_add"
+source = "kernels/vector_add.rasm"
+entries = ["vector_add"]
+targets = ["wgsl"]
+
+[[program]]
+name = "advanced_reduction"
+source = "kernels/advanced_reduction.slang"
+entries = ["reduce_sum"]
+targets = ["spirv"]
+```
+
+The manifest describes build inputs and intended outputs. It does not replace the source-language syntax, runtime API, or V module system.
+
+## 3. Host-side use
+
+V code loads a compiled program or pipeline artifact, allocates resources, binds them, and dispatches work. This is illustrative API pseudocode, not a finalized public API:
 
 ```v
 import compute
 
 fn main() {
-    mut device := compute.default_device()!
+    mut device := compute.Device.default()!
 
-    mut a := device.alloc[f32](1024)!
-    mut b := device.alloc[f32](1024)!
-    mut result := device.alloc[f32](1024)!
+    mut input_a := device.buffer[f32](1024)!
+    mut input_b := device.buffer[f32](1024)!
+    mut result := device.buffer[f32](1024)!
 
-    device.copy_from_host(mut a, input_a)!
-    device.copy_from_host(mut b, input_b)!
+    device.upload(mut input_a, host_a)!
+    device.upload(mut input_b, host_b)!
 
-    mut queue := device.queue()
-    event := queue.dispatch(
-        vector_add,
-        grid: compute.grid_1d(4),
-        block: compute.block_1d(256),
-        a,
-        b,
-        result,
-        1024,
+    program := compute.Program.from_artifact(
+        'build/compute/vector_add',
     )!
 
+    pipeline := device.compute_pipeline(
+        program.entry('vector_add')!,
+    )!
+
+    mut commands := device.command_buffer()
+    commands.begin_compute_pass()!
+    commands.set_pipeline(pipeline)!
+    commands.bind_buffer('a', input_a)!
+    commands.bind_buffer('b', input_b)!
+    commands.bind_buffer('result', result)!
+    commands.dispatch([4, 1, 1])!
+    commands.end_compute_pass()!
+
+    event := device.submit(commands)!
     event.wait()!
-    output := device.copy_to_host(result)!
+
+    host_result := device.download[f32](result)!
 }
 ```
 
-The API should make the following concepts available, subject to final naming and factoring:
+The API should make resource ownership and synchronization visible. It must not silently copy arbitrary host values to device memory or globally synchronize after every operation.
 
-- `Device`: a physical or logical compute device and its capabilities.
-- `Buffer[T]`: owned device-accessible storage with a known element type and size.
-- `DeviceSlice[T]` or an equivalent view: a bounded view into device storage.
-- `Queue`: an ordered submission stream for transfers and compute operations.
-- `Event`: a handle representing completion or failure of submitted work.
-- `Program` or `Kernel`: a compiled device program and its entry points.
-- `Capabilities`: supported features, limits, memory properties, and optional extensions.
-- `Dispatch`: launch dimensions and kernel arguments.
+The host API may support named bindings, reflected binding indices, or generated typed binding wrappers. The implementation should prefer compile-time or build-time validation when metadata is available, while retaining runtime validation for dynamically selected programs and devices.
 
-The API should use V's normal error-handling conventions for failures such as missing devices, unsupported operations, allocation failures, compilation failures, and execution errors.
+## 4. Choosing RasmShader or Slang
 
-## 2. V-native device kernels
+RasmShader is intended for the common case: a compact, statically typed, V-flavored language with a deliberately limited feature set and predictable portability. It should remain smaller than Slang. Its purpose is not to reproduce every Slang feature.
 
-A device kernel is an explicitly marked V function compiled for an accelerator target. An attribute is the preferred direction because it makes device execution opt-in and fits V's existing attribute mechanism. The exact attribute name and syntax remain open for review.
+Slang is the advanced path. Users can author `.slang` files directly when they need features outside the RasmShader profile, vendor-specific capabilities, advanced type-system facilities, specialized shader stages, or Slang's own compiler and reflection ecosystem.
 
-Illustrative pseudocode:
+Both source choices must integrate with the same V-side resource and pipeline concepts where the selected runtime backend can represent the compiled artifact. A shared host API does not imply that every shader can target every backend.
 
-```v
-@[gpu_kernel]
-fn vector_add(
-    a gpu.DeviceSlice[f32],
-    b gpu.DeviceSlice[f32],
-    mut output gpu.DeviceSlice[f32],
-    n u32,
-) {
-    i := gpu.global_id(.x)
+## 5. RasmShader's relationship to Slang
 
-    if i < n {
-        output[i] = a[i] + b[i]
-    }
-}
+RasmShader should be treated as a frontend, not as a new backend or a replacement for Slang's optimizer and target ecosystem.
+
+The preferred compilation path is:
+
+```text
+.rasm source
+    -> RasmShader frontend
+    -> validated RasmShader representation
+    -> Slang source or Slang compiler input
+    -> Slang compiler
+    -> target artifact
+    -> V compute metadata
 ```
 
-The function is still written using V syntax, but it is not an ordinary host function. It is checked and compiled under a device execution model. Device builtins such as global invocation IDs, workgroup IDs, local invocation IDs, barriers, and atomics should be exposed through a small, documented module or intrinsic set rather than through implicit compiler magic.
+For a restricted subset, a direct lowering path to WGSL may be used as an optimization or bootstrap path, but only if it is covered by conformance tests proving semantic equivalence with the canonical lowering path. Direct WGSL generation must not become a second independently evolving semantics for RasmShader.
 
-The compiler must reject operations that are not supported by the selected device execution model. Diagnostics should identify the unsupported operation and, where possible, explain an alternative.
+RasmShader is currently specified and prototyped in the RasmAra project. This RFC does not make the whole RasmAra library a dependency of V, nor does it assume that every RasmShader feature in its specification is already implemented. If RasmShader is adopted as a supported frontend, its compiler must be independently reusable, versioned, testable, and distributable without requiring the RasmAra rendering library.
 
-The initial device subset is expected to include scalar integer and floating-point types, booleans, suitable fixed-layout structs, bounded arrays or slices, arithmetic, comparisons, branches, loops, and explicitly supported memory and synchronization operations. Dynamic allocation, operating-system APIs, file and network I/O, strings, maps, goroutines, channels, reflection, and unrestricted dynamic dispatch should be unavailable in the initial kernel model.
+## 6. Tensor accelerators are a separate model
 
-This is a proposed starting point, not a final exhaustive list. The accepted subset must be defined precisely and must be validated by the compiler rather than relying on backend-specific errors.
+Thread-oriented GPU compute and tensor-graph accelerators should not be forced into one kernel language. GPU compute typically exposes explicit workgroups, resource bindings, and dispatch. TPU-class execution commonly consumes a tensor program or computation graph that is compiled for a target runtime.
 
-## 3. Tensor and graph execution
-
-Not all accelerators expose a thread-and-workgroup programming model. TPU-class devices commonly execute compiled tensor programs or computation graphs. For that reason, tensor execution should be a separate programming model built on shared device and runtime concepts.
-
-Illustrative pseudocode:
-
-```v
-import compute.tensor
-
-fn main() {
-    mut graph := tensor.Graph.new()
-
-    a := graph.input[f32]([1024, 1024])!
-    b := graph.input[f32]([1024, 1024])!
-
-    c := graph.matmul(a, b)
-    d := graph.relu(c)
-
-    program := graph.compile(.xla)!
-    result := program.run({
-        'a': input_a
-        'b': input_b
-    })!
-}
-```
-
-This API is illustrative and is not proposed as part of the first GPU-kernel milestone. Tensor graphs have different constraints from ordinary GPU kernels, including shape specialization, graph-level optimization, and backend-specific operator support. They should not be forced into the same abstraction as a thread-level kernel.
-
-A future implementation could lower a V tensor graph through a portable representation such as StableHLO and execute it through an appropriate runtime such as PJRT/XLA. The architecture should allow this without making XLA a dependency for users who only need GPU kernels.
+A future V tensor API may use a graph representation and a toolchain such as StableHLO/OpenXLA/PJRT. That work should be designed in a follow-up RFC after the GPU runtime and shader integration are evaluated. The initial API must not label an XLA graph as a GPU kernel or require tensor runtimes for ordinary GPU programs.
 
 # Reference-level explanation
 
-## 1. Architectural layers
+## 1. Architectural boundaries
 
-The implementation should separate the following layers. These are conceptual responsibilities; they do not mandate an exact directory structure or package boundary.
+The implementation should separate five responsibilities:
 
-### 1.1 Language and frontend
+1. **V host API**: resource ownership, buffer allocation, data transfers, command recording, pipeline creation, dispatch, synchronization, and error reporting.
+2. **Shader frontends**: RasmShader and Slang source parsing/compilation. These are not part of the V language parser.
+3. **Build integration**: tool discovery, compiler invocation, target selection, dependency tracking, caching, and packaging of device artifacts.
+4. **Reflection and ABI metadata**: a versioned frontend-neutral representation of entry points, resource bindings, data layouts, workgroup requirements, and required capabilities.
+5. **Runtime backends**: execution APIs such as WebGPU/wgpu, Vulkan, CUDA, HIP, or Metal, selected and linked independently where practical.
+
+The V compiler should not parse shader bodies, type-check shader-language expressions, lower them through the V AST, or own a universal GPU IR in the initial design. It may understand build declarations or module metadata needed to invoke the appropriate external toolchain, but shader-language semantics remain the responsibility of the corresponding frontend.
+
+## 2. Shader frontend contract
+
+A frontend must be able to provide the following information for each compiled program:
+
+- Source language and frontend/compiler identity and version.
+- One or more entry points, with their names and execution stages.
+- Target artifact format and target profile/version.
+- Resource declarations, resource classes, binding groups/sets, binding indices, and access modes.
+- Uniform/constant data layouts, field offsets, sizes, and alignment where applicable.
+- Entry-point parameters and result/interface metadata where applicable.
+- Compute workgroup size or equivalent dispatch constraints.
+- Required optional features/capabilities and relevant device limits.
+- Compile diagnostics, including source file and line/column where available.
 
-The existing V parser and type checker should remain the source of truth for V syntax and ordinary language semantics. Device declarations should be recognized through existing language mechanisms where possible, especially attributes and module-level declarations.
+The frontend contract should not require every compiler to expose the same source-language features. It requires enough metadata for V to validate and bind the resulting artifact safely.
 
-The compiler should identify device entry points and the declarations reachable from them. Host and device code must not be confused merely because they appear in the same source file.
+## 3. RasmShader frontend
 
-### 1.2 Device semantic validation
+RasmShader is the simple frontend candidate. Its current language design is documented by the RasmAra `SPEC.md`, section 4. The design includes a V-flavored syntax, explicit conversions, scalar/vector/matrix/array types, structs, enums, attributes for shader stages and resource bindings, and a restricted Tier 1 model. Direct Slang authoring is the advanced tier.
 
-A device-specific validation pass should check:
+The RasmAra specification includes `@compute`, `@builtin`, `@group`, and `@binding` in its planned attribute model. However, the current implementation status must be distinguished from the intended language design. The RasmAra roadmap reports a Tier 1 lexer/parser/type-checker and lowering to WGSL and HLSL-like Slang for a limited subset; loops, `match`, textures, and modules are still listed as incomplete. Therefore this RFC does not assume that a production-ready RasmShader compute profile already exists.
 
-- Whether a declaration is permitted in device code.
-- Whether called functions are device-compatible.
-- Whether types have a supported device representation and layout.
-- Whether pointer and slice operations stay within permitted device address spaces.
-- Whether synchronization and atomic operations are used in valid contexts.
-- Whether the kernel's required capabilities are supported by the selected target.
+Before RasmShader can be considered a supported V compute frontend, its specification and implementation need a defined compute profile, including at least:
 
-The pass should operate on typed compiler information rather than attempting to infer validity from generated source text.
+- A compute entry-point stage.
+- Workgroup-size declaration and validation.
+- Builtins for global invocation ID, local invocation ID, workgroup ID, and other agreed execution indices.
+- Storage-buffer declarations with explicit read/write access.
+- Uniform/constant resources and resource-binding rules.
+- Workgroup/shared memory where supported by the selected portable profile.
+- Atomic operations and barriers with defined scope and memory semantics.
+- A clear mapping of shader data types and struct layouts to the selected target ABI.
+- Capability requirements for features that are not part of the portable baseline.
+- Diagnostics for unsupported language features and backend capability mismatches.
 
-### 1.3 Device intermediate representation
+These requirements should be developed in the RasmShader project and reviewed there. This V RFC defines what V integration needs from the frontend; it does not attempt to freeze all RasmShader syntax or govern its independent release process.
 
-The compiler should introduce a target-independent representation for device operations. The representation should be sufficiently explicit to preserve:
+The initial RasmShader profile should prefer explicit, fixed-width numeric types, explicit conversions, statically knowable layouts, and a limited control-flow model. It should not grow merely to match Slang feature-for-feature. More advanced needs should use Slang directly.
 
-- Scalar types and conversions.
-- Control flow and function calls.
-- Loads and stores.
-- Address spaces and memory access properties.
-- Kernel entry points and parameters.
-- Global, workgroup, and local invocation identifiers.
-- Workgroup/shared memory where supported.
-- Barriers and atomic operations.
-- Required capabilities and resource limits.
+## 4. Slang frontend
 
-The IR should not expose vendor-specific instructions as its only representation. Backend-specific optimizations may introduce target-specific operations in later lowering stages, provided capability requirements remain explicit.
+Slang is both a shader language and a compiler toolchain. It is the advanced source path and the preferred canonical lowering target for RasmShader.
 
-A small V-owned IR is a reasonable starting point. Using MLIR or another compiler framework may be evaluated as an implementation option, but no such framework should be a mandatory dependency of the language or of ordinary V builds solely because this feature exists.
+The integration may use:
 
-### 1.4 Code generation
+- The `slangc` command-line compiler for ahead-of-time artifact generation where its outputs and options are sufficient.
+- The Slang compilation API when the build tool needs programmatic control over sessions, targets, modules, entry points, or reflection.
+- A small optional helper executable or binding layer if needed to isolate the Slang SDK from the V compiler and runtime.
 
-Device code generation should be isolated from the existing host backend. Initial code generation can target a portable shader or compute representation, while later backends can target native intermediate languages or toolchains.
+The implementation must not assume that invoking `slangc` alone automatically makes all reflection data available to V. Slang's reflection workflow is exposed through its compilation API; the exact mechanism for producing V-consumable metadata must be selected and tested. It may use the Slang API directly or a dedicated helper that emits the common metadata format.
 
-Candidate targets include:
+Target and feature support is version-dependent. A frontend must report the exact Slang version and selected target profile. Experimental or incomplete targets must not be advertised as stable merely because Slang can emit some form of source or intermediate output for them.
 
-- WGSL through WebGPU-compatible runtimes.
-- SPIR-V for Vulkan and compatible compute environments.
-- PTX for NVIDIA CUDA environments.
-- AMDGPU code through HIP/ROCm toolchains.
-- MSL and Metal runtime integration for Apple platforms.
+## 5. Common artifact and reflection metadata
 
-The exact supported set must be established by demonstrated implementation and testing. A target must not be advertised as supported merely because source code can be emitted for it.
+A compiled program should consist of one or more target-specific artifacts plus a sidecar metadata document or equivalent embedded metadata. The metadata format must be versioned independently from the V compiler and individual frontend versions.
 
-### 1.5 Runtime and backend interface
+An illustrative artifact layout is:
 
-The runtime should provide a common host-facing contract for device discovery, resource management, data transfer, queue submission, completion, and error reporting.
+```text
+build/compute/
+    vector_add/
+        program.vmeta
+        wgsl/
+            vector_add.wgsl
+        spirv/
+            vector_add.spv
+```
 
-Backends should implement this contract while exposing backend-specific capabilities through explicit queries or typed extension APIs. A common interface must not pretend that every backend supports the same limits, memory model, synchronization primitives, or numeric operations.
+The exact file extensions and layout are implementation details. The logical metadata should contain:
 
-The initial implementation may use an existing runtime such as `wgpu-native` for a portable end-to-end path. Such a choice is an implementation strategy, not a permanent restriction on the compiler IR or public API. Native CUDA, HIP, Vulkan, and Metal integrations can be added independently.
+```text
+ComputeProgramMetadata
+    schema_version
+    source
+        language
+        compiler
+        compiler_version
+        source_hash
+    targets[]
+        format
+        profile
+        artifact_path
+        artifact_hash
+    entry_points[]
+        name
+        stage
+        workgroup_size
+        resources[]
+            name
+            kind
+            access
+            group_or_set
+            binding
+            element_type
+            array_shape
+            minimum_size
+            layout
+        required_capabilities[]
+```
 
-The runtime should not require every backend to be linked into every V executable. Backend discovery and loading should be optional and should fail with actionable errors when a requested backend is unavailable.
+This is a conceptual schema, not a prescribed serialization format. JSON, a compact binary representation, or a format already used by the build system may be evaluated. Metadata must be deterministic and validated against its schema version.
 
-## 2. Kernel execution model
+The runtime must reject incompatible metadata versions, missing artifacts, mismatched target formats, invalid bindings, and host resource layouts that do not match the compiled program. Where source-level type information is available, generated or compiler-checked binding wrappers are preferable to unchecked string-based binding calls.
 
-The kernel model should define a launch as an explicit operation with:
+The common metadata is not a universal shader IR. It describes the compiled interface needed by the host; it does not attempt to represent shader instructions or normalize all frontends' semantics.
 
-- A selected device and queue.
-- A kernel entry point.
-- A grid or dispatch extent.
-- A workgroup or block size where the target model uses one.
-- Typed arguments and resource bindings.
-- Any required dynamic shared-memory size or equivalent resources.
+## 6. Host/device ABI and resource binding
 
-The compiler and runtime must validate statically knowable constraints at compile time and runtime-dependent constraints before dispatch. Invalid launch dimensions, missing resources, unsupported capabilities, and incompatible argument layouts must produce errors rather than undefined behavior where validation is possible.
+V host values and shader values do not automatically share a binary layout. The integration must define a conservative ABI for data crossing the host/device boundary.
 
-The design should distinguish the logical dispatch model from backend-specific execution terminology. For example, CUDA uses grids and blocks, while WebGPU uses workgroups and workgroup sizes. The public abstraction should use concepts that can be mapped explicitly and should not imply that every backend has identical scheduling behavior.
+The initial contract should cover:
 
-## 3. Device subset and call graph
+- Fixed-width scalar numeric types and booleans, with explicit representation rules.
+- Fixed-size arrays and structs composed only of ABI-supported fields.
+- Struct alignment, padding, field offsets, and total size.
+- Resource handles that are distinct from ordinary host pointers.
+- Explicit storage access modes such as read-only, write-only, and read-write.
+- Explicit uniform/constant data and storage resources.
+- Validation of resource type, binding index, access mode, and minimum buffer size.
 
-A kernel and every function reachable from it must satisfy the device subset. A host-only function must not be callable from a kernel. The compiler should report the path from the kernel to the unsupported declaration when practical.
+Arbitrary V structs must not be assumed to match shader layouts. Types that cross the boundary should be checked against reflected metadata at build time where possible, or validated at pipeline creation. If automatic layout generation is introduced, the generated representation must be deterministic and visible to the user.
 
-Initial restrictions should favor predictable compilation and portability:
+V pointers, references, strings, maps, interfaces, and runtime-managed objects must not be passed to a shader as if they were device pointers or packed data. Backend-specific interop may expose unsafe operations, but those operations must be explicit and documented.
 
-- No implicit heap allocation in device code.
-- No operating-system or host-runtime services.
-- No strings, maps, channels, goroutines, reflection, or general-purpose dynamic interfaces in the initial subset.
-- No unrestricted function pointers or dynamic dispatch.
-- No implicit capture of host closures or host variables.
-- No implicit host pointer dereferencing from device code.
-- No implicit memory transfer or hidden synchronization.
+## 7. Runtime model
 
-The compiler may later support additional features when their representation and semantics can be defined consistently across supported backends. Unsupported features should fail explicitly rather than silently fall back to host execution.
+The V-facing runtime should provide concepts equivalent to:
 
-## 4. Memory, ownership, and safety
+- `Device`: a logical or physical device, with identity and queried capabilities.
+- `Buffer[T]` or an equivalent typed resource handle: device-accessible storage with explicit size and usage.
+- `Texture` and `Sampler` where needed by compute or shared graphics APIs.
+- `Program`: compiled artifacts and metadata for one or more entry points.
+- `ComputePipeline`: a program entry point plus validated target-specific state.
+- `CommandBuffer` or `Queue`: ordered work submission.
+- `Event`/`Fence`/`Semaphore`: completion and dependency tracking.
+- Explicit upload/download/copy operations.
 
-Host memory and device memory are distinct resources. The API must make it possible to determine where a buffer resides, who owns it, and when it can be used or released.
+The exact API may live in `vlib` or in an independently versioned package. That boundary is unresolved and should be decided with V maintainers. This RFC proposes the semantic contract, not an immediate commitment to a specific module path or complete graphics API.
 
-The design should specify:
+Runtime behavior must be explicit:
 
-- Ownership and lifetime rules for device allocations.
-- Whether and how buffer views borrow their underlying allocation.
-- Rules for using a buffer while queued work may still access it.
-- Whether host-visible or unified-memory allocations are represented as distinct buffer types or capabilities.
-- Alignment, layout, and ABI requirements for types transferred to device memory.
-- Bounds behavior for device slices and the guarantees that can be enforced in each backend.
-- The behavior of allocation and transfer failures.
+- Upload and download operations must be visible in source code.
+- Dispatch must specify the logical work extent and any target-specific workgroup configuration required by the selected API.
+- Operations submitted to the same queue must have documented ordering guarantees.
+- Cross-queue dependencies must use explicit synchronization primitives.
+- Waiting for a specific event must not imply an undocumented global device synchronization.
+- Resource destruction must not invalidate resources still used by queued work. The implementation should use ownership/lifetime mechanisms where practical and runtime validation otherwise.
+- Errors from unavailable devices, unsupported features, allocation, compilation, invalid binding, dispatch, and execution must be reported through V error handling conventions.
 
-The preferred default is explicit allocation and explicit transfer. The implementation should prevent releasing or mutating resources in ways that violate outstanding queue work, using V's ownership and lifetime mechanisms where feasible and runtime validation where compile-time enforcement is not possible.
+The public abstraction should not pretend that CUDA grids/blocks, Vulkan dispatch, and WebGPU workgroups have identical scheduling or memory semantics. It may provide common logical dimensions while exposing backend-specific limits and extensions explicitly.
 
-Device-side pointers must not be treated as ordinary host pointers. Any unsafe escape hatch should be explicit, narrowly scoped, and documented as backend- or device-specific.
+## 8. Backend model and capability reporting
 
-## 5. Queues, events, and synchronization
+A runtime backend implements the host-side resource and submission contract for a particular execution API. A shader frontend emits artifacts accepted by one or more backends. These are separate axes:
 
-The runtime should define ordering guarantees for operations submitted to a queue. It should support waiting for a specific event and, where useful, waiting for a queue to become idle.
+- **Frontend** answers: what language is the shader written in, and how is it compiled?
+- **Artifact target** answers: what compiled representation is produced?
+- **Runtime backend** answers: how is the artifact loaded and executed on a device?
 
-The API should not force a global device synchronization after every dispatch. Synchronization should be explicit and as narrow as possible. Cross-queue dependencies should be represented through events or equivalent dependency primitives.
+The implementation must not conflate these axes. For example, RasmShader may lower to Slang, Slang may produce SPIR-V, and a Vulkan backend may load that SPIR-V. Another build may produce WGSL and use a WebGPU backend.
 
-The semantics of host access to a resource while device work is in flight must be documented. A program must not observe partially written results unless it explicitly uses an API that permits such access.
+A backend must expose capabilities and limits, including (where applicable): workgroup dimensions, workgroup memory, supported numeric types, atomic operations, subgroup features, timestamp support, texture/storage formats, and optional specialized instructions.
 
-Kernel-level barriers and atomics are separate from host-side event synchronization and must have clearly documented scopes and memory-order guarantees.
+Capabilities must be queryable. A program's declared requirements must be checked before dispatch. The runtime must report unsupported capabilities rather than silently pretending that a feature is available. Emulation is allowed only where semantics are preserved, documented, and acceptable to the caller.
 
-## 6. Capabilities and portability
+The initial implementation should prioritize one portable end-to-end path instead of claiming many partially functional backends. `wgpu-native`/WebGPU is a candidate because it offers a native C-facing integration and portable WGSL execution. A Vulkan/SPIR-V path is another candidate for more direct native control. The RFC intentionally leaves the first backend choice open pending a prototype and maintainer feedback.
 
-The portable API should provide capability queries for relevant limits and optional features. Examples include workgroup size limits, supported numeric types, subgroup operations, shared memory, atomic operations, timestamp queries, and specialized matrix instructions.
+Native CUDA, HIP, Vulkan, and Metal integrations may be added incrementally. Their availability must be based on tested runtime behavior, not merely successful compilation or source generation.
 
-There should be two levels of portability:
+## 9. Build integration and `.vcompute`
 
-1. **Portable subset:** programs use features supported by the declared baseline and are expected to compile on every backend that claims that baseline.
-2. **Capability-specific code:** programs may require optional features and must declare or check those requirements explicitly.
+The build integration is responsible for:
 
-The API should not promise that all devices support the same precision, subgroup width, memory behavior, or performance characteristics.
+- Discovering optional frontend/compiler tools.
+- Selecting the frontend from the source extension or an explicit manifest field.
+- Passing explicit target profiles, defines, include paths, and compiler options.
+- Tracking shader sources, imported modules, compiler versions, target profiles, and options as build dependencies.
+- Producing target artifacts and versioned metadata.
+- Caching artifacts using all relevant inputs, including source hashes, compiler versions, target versions, and options.
+- Supporting cross-compilation when the target compiler is installed, without requiring the target device to be physically present at build time.
+- Packaging only the artifacts required by the selected deployment targets.
 
-Compile-time target specialization may be provided where it can be implemented deterministically. Runtime capability checks should remain available when the actual device is not known until execution.
+The default should be offline/ahead-of-time compilation. Runtime compilation or JIT may be supported as an explicit development or deployment mode, not as an implicit requirement.
 
-A backend must report unsupported features accurately. It must not silently emulate an operation with materially different semantics or performance unless that emulation is documented and explicitly acceptable.
+The optional `.vcompute` manifest should not become a mandatory project file. Its final syntax and relationship to `v.mod` or future V build configuration require review. The build should remain usable for a single shader without forcing users to maintain a manifest.
 
-## 7. Compilation and build integration
+Ordinary V builds must not search for, download, or link shader compilers or GPU runtimes unless the project requests compute functionality. Optional dependencies should be opt-in and failure messages should identify the missing tool and the action required.
 
-The default V build must remain unaffected by unused accelerator functionality. A project that does not import or compile compute features should not need a GPU SDK, shader compiler, vendor driver, or accelerator runtime.
+## 10. Separation from tensor/graph execution
 
-The implementation should define how device artifacts are produced and packaged. The preferred direction is deterministic ahead-of-time compilation when the target toolchain is available, with any runtime compilation or JIT mode being explicit and optional.
+A tensor graph is not simply a shader module with different names. It has graph-level semantics, shape specialization, operation legality, layout and precision constraints, and a compilation pipeline that may perform fusion and target-specific scheduling.
 
-Build configuration should make the target backend and relevant compiler/toolchain versions visible. Cached artifacts must account for source code, compiler version, target architecture, backend version, and relevant compile-time options.
+A future tensor subsystem may define:
 
-Cross-compilation must be considered: building on a machine without the target device should be possible when the necessary target compiler is installed. Running the resulting program may still require a compatible device and runtime.
+- Typed tensor values and shapes.
+- Graph construction and graph compilation.
+- Shape and dtype constraints.
+- A graph-level intermediate representation.
+- Lowering to StableHLO or another agreed portable graph representation.
+- Runtime integration through OpenXLA/PJRT or another target-specific runtime.
 
-## 8. Tensor and graph execution boundary
+That subsystem may share device discovery, allocation, synchronization, and result handling with the GPU runtime when the semantics align. It must not be forced through the shader metadata schema or shader pipeline model. TPU support should be handled by a separate follow-up RFC.
 
-Tensor graph execution should share device discovery, resource ownership, result handling, and backend selection concepts where appropriate. It should not be forced to use the kernel IR if graph-level operations need a different representation.
+## 11. Relationship to RasmAra
 
-A future tensor subsystem may define typed tensors, shapes, graph construction, graph compilation, and execution. A backend such as XLA may consume a graph representation such as StableHLO and use a runtime such as PJRT.
+RasmAra is a V graphics/game library whose current specification describes Slang as its primary shader toolchain and RasmShader as a simpler frontend that lowers to Slang, with an optional direct WGSL path for a trivial subset. Its `ROADMAP.md` reports a Tier 1 RasmShader compiler prototype that lowers a limited subset to WGSL and HLSL-like Slang; the roadmap also lists loops, `match`, textures, and modules as incomplete at the time this RFC was prepared.
 
-This RFC does not standardize a complete tensor operator set or guarantee that every tensor graph can run on every backend. Operator coverage, shape constraints, precision behavior, and graph compilation are backend-specific concerns that must be exposed through capabilities and diagnostics.
+This is relevant prior work, not a dependency decision. The V ecosystem should not require users to install the RasmAra graphics library in order to compile RasmShader. If the community wants RasmShader as a supported frontend, the compiler should be packaged and versioned independently or exposed through a stable standalone tool/library interface. The compiler's governance, release cadence, and compatibility policy must be explicit before it becomes a required part of any V distribution.
 
-## 9. Testing and diagnostics
+The runtime integration should also avoid duplicating graphics APIs already provided by libraries such as RasmAra. A common compute contract can be used by multiple libraries, while each library remains free to expose a higher-level rendering or simulation API.
 
-The feature should be tested in layers:
+## 12. Diagnostics and tooling
 
-- Host API and runtime tests that do not require a physical accelerator, using mocks or a software backend where appropriate.
-- Device-kernel compile tests for valid and invalid device-subset programs.
-- Backend conformance tests for buffer transfers, dispatch, synchronization, errors, and supported capabilities.
-- Tests on real hardware for every backend claimed as supported.
-- Performance benchmarks that compare equivalent workloads and report hardware, driver, compiler, and runtime versions.
+Diagnostics should preserve source-language identity and source locations through the compilation pipeline. A diagnostic should indicate whether it originated in:
 
-A backend should not be marked fully supported solely because it passes compile-only tests. Support claims should distinguish compile-time support, runtime availability, hardware-tested status, and known limitations.
+- RasmShader parsing or type checking.
+- Slang compilation.
+- Target lowering or validation.
+- Reflection/metadata generation.
+- V host-side ABI or resource validation.
+- Runtime device creation, allocation, binding, dispatch, or execution.
 
-Compiler diagnostics should identify whether an error comes from V device validation, target code generation, backend compilation, resource validation, or runtime execution.
+The build should show the actual compiler and target versions used. Debug builds may support shader hot reload, but hot reload is not a requirement for the initial stable contract.
+
+A backend or frontend must not be called fully supported solely because it can emit source or compile an artifact. Support levels should distinguish at least:
+
+- Source parsing/type-checking.
+- Target artifact generation.
+- Reflection/metadata generation.
+- Runtime pipeline creation.
+- Execution on a software or emulated device.
+- Execution verified on real hardware.
+
+## 13. Testing and conformance
+
+Testing should be split into independently testable layers:
+
+1. **Build tests**: tool discovery, deterministic invocation, caching, dependency tracking, and cross-compilation.
+2. **Frontend tests**: valid/invalid RasmShader programs, supported Slang programs, and source-location diagnostics.
+3. **Metadata tests**: stable schema, reflection correctness, layout, resource access, and target requirements.
+4. **Host API tests**: allocation, copies, command recording, event ordering, error paths, and resource lifetime, using mocks or a software backend where appropriate.
+5. **Backend tests**: pipeline creation, dispatch, synchronization, and readback on each claimed backend.
+6. **Hardware tests**: real-device execution for every backend advertised as hardware-supported.
+7. **Numerical tests**: comparison against a trusted CPU implementation with explicitly documented precision tolerances.
+8. **Performance tests**: measured transfer and dispatch costs, with hardware, driver, compiler, and runtime versions reported.
+
+At minimum, the first compute milestone should include vector addition, a reduction, and a simple image/buffer transform, with both successful output checks and negative tests for invalid bindings and unsupported features.
 
 # Drawbacks
 
-- This feature introduces substantial compiler, runtime, testing, and documentation complexity.
-- Device programming has different execution, memory, and synchronization models from ordinary CPU code; a common API can obscure important differences if designed too aggressively.
-- A restricted device subset may surprise users who expect every V feature to work in kernels.
-- Supporting multiple vendors requires ongoing maintenance as hardware, drivers, toolchains, and standards evolve.
-- Some backends require substantial external toolchains and may not be practical to build or test in every CI environment.
-- A portable intermediate representation may initially prevent access to some hardware-specific optimizations unless extension mechanisms are designed carefully.
-- Runtime compilation can reduce deployment simplicity, while ahead-of-time compilation can make cross-compilation and artifact distribution more complex.
-- TPU and tensor-graph support is a significant additional project and should not be mistaken for a small extension to GPU kernels.
+- Users must learn or maintain another language for device code. This is intentional, but it means shader authoring is not pure V.
+- External shader compilers add toolchain installation, versioning, packaging, and CI complexity.
+- RasmShader is an additional language project whose implementation and specification must be maintained. Its V-like syntax does not make it free to implement.
+- Slang's target support and feature maturity vary by backend and release. A frontend that compiles does not guarantee that a given runtime can execute the output.
+- Reflection and ABI metadata form a compatibility boundary that must be versioned and tested carefully.
+- A shared runtime API can hide important differences between devices if it is designed as a lowest-common-denominator abstraction.
+- Maintaining both a simple frontend and an advanced frontend increases documentation and testing requirements.
+- A manifest file may become unnecessary configuration if its scope is not kept small and optional.
+- This proposal does not provide automatic CPU/GPU offloading or automatic data movement; programmers remain responsible for explicit transfers and dispatch.
+- Tensor/TPU support remains a separate and substantial project.
 
 # Rationale and alternatives
 
-## Why a layered architecture?
+## Why external shader languages instead of V-native kernels?
 
-A layered design allows V to share the concepts that genuinely overlap between compute devices while preserving differences in execution models. It also allows the host API, kernel compiler, runtime, and backend implementations to evolve independently.
+A V-native kernel model would require a device subset, new compiler analysis, a kernel call-graph checker, a device IR or direct code generators, and ongoing semantic coordination across targets. That cost is not justified when mature shader languages and compilers already exist. Keeping device code external also avoids adding GPU-specific syntax or limitations to the V language itself.
 
-Keeping accelerator support optional protects the simplicity and build characteristics of ordinary V programs. A separate device compilation path avoids forcing a redesign of the established host compiler backend.
+## Why both RasmShader and Slang?
 
-## Alternatives considered
+They serve different audiences and should not be treated as mutually exclusive:
 
-### CUDA-only integration
+- RasmShader offers a small, statically typed, V-flavored language for common portable shader tasks.
+- Slang offers a richer language and direct access to advanced compiler features and target-specific capabilities.
 
-A CUDA-only design would provide a direct path to NVIDIA hardware and a mature toolchain, but it would make the language feature vendor-specific and would exclude other devices from the core programming model. CUDA can be an important backend without defining the public architecture.
+RasmShader should lower to Slang rather than reimplementing optimization and target code generation. Direct lowering to WGSL may be retained for a small subset only when it is tested against the canonical lowering path.
 
-### Foreign-function bindings only
+If RasmShader cannot reach an independently maintainable compiler and a sufficiently complete compute profile, V should still be able to proceed with Slang-only integration. The architecture must not block the runtime on RasmShader's maturity.
 
-Bindings to CUDA, HIP, OpenCL, Vulkan, or vendor libraries are useful and should remain possible. However, bindings alone do not provide V-native kernel authoring, a common resource model, or compiler-enforced device restrictions.
+## Why not Slang only?
 
-### WebGPU-only design
+Slang-only is the simplest initial integration and is a valid fallback. It does not provide the smaller, V-flavored frontend that RasmShader is designed to offer. Supporting RasmShader as an optional frontend can improve approachability without changing the V compiler, provided it remains independently versioned and does not become a mandatory dependency.
 
-WebGPU and WGSL provide a useful portable baseline and are attractive for an initial implementation. However, making WebGPU the permanent abstraction ceiling could limit access to native features and specialized compute capabilities. It should be an initial backend option, not the definition of all V compute semantics.
+## Why not RasmShader only?
 
-### Mandatory LLVM or MLIR adoption
+A deliberately small language cannot reasonably expose every feature of an advanced shader compiler. Users need an escape hatch for advanced features, specialized stages, and backend-specific capabilities. Slang is that escape hatch and also the canonical lowering target for RasmShader.
 
-LLVM and MLIR provide valuable compiler infrastructure, including GPU-related dialects and transformations. Requiring one of them for all V builds would increase toolchain complexity and could conflict with V's goals of simple, fast, and self-contained compilation. They may be used by optional backends or implementation experiments without becoming mandatory dependencies.
+## Why not a custom VCompute language or `.vcompute` as the language?
 
-### Automatic CPU/GPU offloading
+A new shader language would duplicate existing language and compiler work. `.vcompute` should be a manifest/build description only; shader code remains in `.rasm` or `.slang` files.
 
-Automatically moving arbitrary V code to a device would require complex escape analysis, data movement inference, synchronization, and fallback behavior. It would make performance and memory behavior less predictable. This proposal favors explicit kernel declarations, explicit buffers, and explicit dispatch.
+## Why not rely only on foreign-function bindings?
 
-### One unified kernel and tensor model
+Bindings remain useful for low-level interop, but bindings alone do not provide a common artifact format, reflection contract, build integration, or host-side validation of shader resources. The proposed integration may use native APIs internally without making every application manage them directly.
 
-A single model might appear simpler, but thread-oriented kernels and tensor graph compilers have different semantics and optimization requirements. Sharing runtime concepts while keeping the programming models distinct is more honest and extensible.
+## Why not make WebGPU the permanent abstraction ceiling?
+
+WebGPU/WGSL is a valuable portable baseline, but some native GPU features and hardware-specific capabilities are not expressible through that model. WebGPU may be the first end-to-end backend, but the architecture must allow Vulkan, CUDA, HIP, Metal, and other backends to expose optional capabilities without pretending they are universally available.
+
+## Why keep tensor/TPU separate?
+
+Tensor compilers consume graph-level operations and apply optimizations that are fundamentally different from compiling an explicitly dispatched shader kernel. Reusing the same API for both would either overcomplicate the kernel API or constrain the tensor model. Shared device/runtime concepts may be reused where their semantics genuinely match.
+
+## What if no RFC is accepted?
+
+V applications can continue to use native bindings, and libraries such as RasmAra can continue to manage their own shader compilation and runtime integration. The cost is a fragmented ecosystem with repeated build, metadata, binding, and error-handling work across libraries.
 
 # Prior art
 
-The proposal draws on the following projects and standards:
-
-- **CUDA:** a mature explicit GPU programming model built around kernels, execution hierarchies, memory spaces, and synchronization. It demonstrates the power and complexity of a native vendor platform.
-- **HIP/ROCm:** a vendor-specific GPU platform that illustrates the value of a CUDA-like model beyond NVIDIA hardware.
-- **SYCL:** a single-source heterogeneous programming model. Its separation of host and device execution and its capability model are useful references.
-- **WebGPU and WGSL:** a portable API and shader language that can provide an approachable initial compute backend, with deliberate limits compared with native vendor APIs.
-- **wgpu-native:** a native implementation of the WebGPU API with a C interface, which may reduce the integration burden for an initial V runtime backend.
-- **Triton:** a higher-level GPU kernel language and compiler, particularly relevant to tiled computations and machine-learning workloads.
-- **CubeCL:** an example of a Rust-based multi-backend compute-kernel abstraction.
-- **MLIR GPU dialect:** a reference for representing GPU launch operations, address spaces, and device-specific lowering in compiler infrastructure.
-- **OpenXLA, StableHLO, and PJRT:** relevant prior art for tensor graph compilation and execution across accelerator backends, including TPU environments.
-
-These projects are references, not dependencies or specifications that V must reproduce. V should adopt only the concepts that fit its own language and implementation goals.
+- **Slang**: shader language and compiler with multiple code-generation targets, a compilation API, and reflection support. It is the proposed advanced frontend and canonical lowering target for RasmShader. See the [Slang User's Guide](https://docs.shader-slang.org/en/stable/external/slang/docs/user-guide/index.html), [Compilation API](https://docs.shader-slang.org/en/latest/compilation-api.html), and [Reflection API](https://docs.shader-slang.org/en/stable/external/slang/docs/user-guide/09-reflection.html).
+- **RasmShader / RasmAra**: a V-flavored shader language design and prototype. Its specification explicitly chooses a frontend that lowers to Slang, with direct WGSL lowering considered for a trivial subset. The current state and limitations should be tracked from the [RasmAra SPEC](https://github.com/mahdirir/RasmAra/blob/master/SPEC.md), [ROADMAP](https://github.com/mahdirir/RasmAra/blob/master/ROADMAP.md), and [USAGE](https://github.com/mahdirir/RasmAra/blob/master/USAGE.md).
+- **WGSL and WebGPU**: a portable shader language and host API suitable for a portable baseline, with a deliberately constrained feature model. See the [WGSL specification](https://www.w3.org/TR/WGSL/) and [WebGPU specification](https://www.w3.org/TR/webgpu/).
+- **wgpu-native**: a native implementation of the WebGPU API with a C-facing integration path that may reduce the effort of an initial V runtime backend. See [wgpu-native](https://github.com/gfx-rs/wgpu-native).
+- **CUDA and HIP**: native GPU programming platforms that demonstrate explicit device execution, memory management, and vendor-specific capabilities. See the [CUDA Programming Guide](https://docs.nvidia.com/cuda/cuda-c-programming-guide/) and [HIP documentation](https://rocm.docs.amd.com/projects/HIP/en/latest/).
+- **Vulkan and SPIR-V**: lower-level graphics/compute APIs and an intermediate binary format that provide control beyond a portable WebGPU profile. See [Vulkan](https://www.khronos.org/vulkan/) and [SPIR-V](https://www.khronos.org/spir/).
+- **SYCL**: a heterogeneous programming model that provides useful precedent for separating host and device execution and querying capabilities. See [Khronos SYCL](https://www.khronos.org/sycl/).
+- **Triton and CubeCL**: examples of higher-level kernel authoring and multi-backend kernel compilation. They are useful references but are not proposed dependencies.
+- **OpenXLA, StableHLO, and PJRT**: prior art for a future tensor-graph and TPU-oriented model. See [OpenXLA](https://openxla.org/), [StableHLO](https://openxla.org/stablehlo), and [PJRT](https://openxla.org/xla/pjrt).
 
 # Unresolved questions
 
-The RFC process and prototype implementations should resolve at least the following questions before the design is stabilized:
-
-1. What exact attribute syntax should mark a device kernel and device-callable helper functions?
-2. Should kernel launch dimensions be passed as named dispatch configuration, declared through attributes, or support both?
-3. What is the smallest useful and implementable initial device subset?
-4. Which V types should have a guaranteed device ABI, and how should struct layout and alignment be specified?
-5. How should bounds checks work in kernels, and what guarantees can be offered across backends?
-6. Which ownership and borrowing guarantees can be enforced statically for in-flight device operations?
-7. Should the initial portable backend use `wgpu-native`, direct SPIR-V/Vulkan integration, or another implementation?
-8. What is the minimal backend conformance suite required before a backend can be called supported?
-9. How should backend-specific features be represented without making portable code unreadable?
-10. Should the device IR be V-owned, based on an existing framework, or allow multiple lowering paths?
-11. How should device artifacts be built, cached, distributed, and cross-compiled?
-12. What level of runtime backend loading is appropriate, and should any stable plugin ABI be introduced?
-13. Should tensor graph execution be specified in a follow-up RFC after the kernel and runtime foundations are validated?
-14. What CI hardware and emulation strategy can provide reliable coverage without requiring every contributor to own accelerator hardware?
+1. Should the stable host API be part of `vlib`, or should the RFC define only an integration contract that independent V packages can implement?
+2. What is the smallest useful stable runtime abstraction shared by WebGPU and native APIs without hiding important differences?
+3. Should the first backend be `wgpu-native`/WebGPU, Vulkan/SPIR-V, or a deliberately narrow Slang-only prototype against an existing runtime?
+4. What exact RasmShader compute features and ABI rules are required before it can be called a supported compute frontend?
+5. Should RasmShader be an officially recommended frontend, an optional community frontend, or remain external until its compiler has an independent release and governance model?
+6. What is the appropriate ownership and maintenance boundary between the RasmShader compiler and the RasmAra project?
+7. Should `.vcompute` be a standalone optional manifest, a section in `v.mod`, or a build-system feature that does not introduce a new file format?
+8. What serialization format and compatibility policy should be used for common reflection metadata?
+9. Should the first implementation support only offline compilation, or should it also expose an explicit runtime compilation mode?
+10. How should Slang reflection be obtained and packaged: direct use of the Slang compilation API, a helper process, or generated metadata during build?
+11. Which host/device data types and struct layouts should be part of the initial ABI contract?
+12. How should typed resource bindings be generated or checked without requiring V's compiler to understand shader-language syntax?
+13. What should the initial portable capability profile guarantee?
+14. How should target-specific extensions be exposed while keeping portable code readable?
+15. What CI hardware, software backends, or emulation tools are acceptable for support claims?
+16. Should tensor graph execution be specified in a separate RFC after this proposal is accepted or after a GPU prototype exists?
 
 # Future possibilities
 
-Once the basic architecture is proven, the following areas may be explored independently:
+- A stable, independently versioned RasmShader compiler distribution.
+- Generated V binding wrappers based on shader reflection metadata.
+- Shader hot reload in development builds.
+- Build caching and reproducible shader artifact bundles.
+- Native Vulkan/SPIR-V, CUDA, HIP, Metal, and Direct3D integrations.
+- Profiling, capture, debugging, and source-level shader diagnostics.
+- Subgroup operations, specialized matrix instructions, asynchronous copies, and other optional device features.
+- Multi-device dispatch and peer-to-peer transfers.
+- A CPU/software backend for testing and non-GPU execution where appropriate.
+- A separate tensor/graph RFC based on StableHLO/OpenXLA/PJRT for GPUs, TPUs, and other tensor accelerators.
+- Optional higher-level libraries for BLAS, FFT, image processing, simulation, and machine learning.
 
-- CUDA, HIP, Vulkan/SPIR-V, Metal, and additional WebGPU backends.
-- Specialized subgroup, warp, wave, cooperative, and matrix operations.
-- Shared-memory tiling, asynchronous copies, and target-specific optimization passes.
-- Profiling, tracing, kernel debugging, and device-side diagnostics.
-- Kernel specialization, tuning, and reproducible artifact caching.
-- Multi-device execution and explicit peer-to-peer transfers.
-- CPU compute backends for testing and workloads where accelerators are unavailable.
-- Tensor operations, graph optimization, and StableHLO/XLA integration.
-- TPU and other dataflow/tensor accelerators through dedicated graph-oriented backends.
-- Standard libraries for BLAS, FFT, image processing, and other accelerator workloads, preferably by integrating mature native libraries where appropriate.
-
-These possibilities are not commitments made by this RFC. Each requires separate evaluation of semantics, portability, implementation cost, and maintenance burden.
-
-# References
-
-- [V RFC repository and process](https://github.com/vlang/rfcs)
-- [V RFC template](https://github.com/vlang/rfcs/blob/master/000-template.md)
-- [V contribution guide](https://github.com/vlang/v/blob/master/CONTRIBUTING.md)
-- [NVIDIA CUDA Programming Guide](https://docs.nvidia.com/cuda/cuda-c-programming-guide/)
-- [AMD HIP documentation](https://rocm.docs.amd.com/projects/HIP/en/latest/)
-- [Khronos SYCL](https://www.khronos.org/sycl/)
-- [WebGPU specification](https://www.w3.org/TR/webgpu/)
-- [WGSL specification](https://www.w3.org/TR/WGSL/)
-- [wgpu-native](https://github.com/gfx-rs/wgpu-native)
-- [Triton](https://triton-lang.org/)
-- [CubeCL](https://github.com/tracel-ai/cubecl)
-- [MLIR GPU dialect](https://mlir.llvm.org/docs/Dialects/GPU/)
-- [OpenXLA](https://openxla.org/)
-- [StableHLO](https://openxla.org/stablehlo)
-- [PJRT](https://openxla.org/xla/pjrt)
+These are possible follow-up directions, not commitments of the initial proposal.
