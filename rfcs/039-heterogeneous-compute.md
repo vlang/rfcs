@@ -12,6 +12,8 @@ The proposal defines two complementary shader frontends:
 1. **RasmShader (`.rasm`)**: a small, statically typed, V-flavored shader language intended to be the approachable and portable default for common graphics and compute workloads. RasmShader is a frontend, not a new GPU backend. Its canonical lowering target is Slang, with direct lowering to a portable target such as WGSL allowed for a demonstrably equivalent subset.
 2. **Slang (`.slang`)**: an advanced, full-featured shader language and compiler path for users who need richer language features, specialized GPU capabilities, or direct control over target-specific compilation.
 
+The RasmShader language itself is defined separately in [the RasmShader Language Definition RFC](000-rasmshader-language.md) and its [companion specification](000-rasmshader-language-spec.md). This RFC defines only the V-side integration contract.
+
 Both frontends produce device artifacts plus versioned reflection metadata consumed by a V-side runtime. An optional project manifest, provisionally named `.vcompute`, describes shader sources, entry points, build variants, target profiles, and compiler settings. It is a build description, not another shader language.
 
 Tensor-graph accelerators such as TPU are explicitly separate from thread-oriented GPU kernels. They may later be integrated through a graph-oriented API and a representation/runtime such as StableHLO and OpenXLA, but they are not part of the initial GPU integration contract.
