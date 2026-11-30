@@ -4,6 +4,11 @@
 - **Source extension:** `.rasm`
 - **Proposed language version:** `1.0-draft`
 - **Status:** Draft; not yet a stable compatibility promise
+- **Normative alignment:** This specification is synchronized with RasmAra's
+  canonical `LANGUAGE_SPEC.md` and decision record `DECISIONS.md` (artifact
+  schema 2, language tier `tier1`). The V-side integration RFC
+  `039-heterogeneous-compute.md` intentionally contains no shader-language
+  semantics.
 - **Related RFC:** [RasmShader Language Definition and Portable Shader Frontend](./000-rasmshader-language.md)
 - **Canonical downstream compiler:** Slang
 
@@ -354,7 +359,15 @@ mat3<f32>
 mat4<f32>
 ```
 
-Only square matrices are required by the initial profile. Non-square matrices may be introduced later with explicit dimension notation. Matrix multiplication, scalar multiplication, and vector-matrix multiplication MUST have defined operand order and dimensions. The specification and tests must not rely on backend defaults.
+Only square matrices are required by the initial profile. Non-square matrices may be introduced later with explicit dimension notation. The following rules are normative and MUST NOT be delegated to Slang or WGSL overload resolution:
+
+- A `matN<f32>` is N column vectors; `m[i]` returns column `i` (`vecN<f32>`) and `m[i][j]` selects row `j` of that column.
+- `matN<f32>(s)` creates a diagonal (scaled identity) matrix: diagonal entries `s`, all others `0.0`. It does not fill every component.
+- `matN<f32>(c0, ..., c(N-1))` takes columns in order. The scalar-component form `matN<f32>(v0, ..., v(N*N-1))` is column-major: column 0's rows first, then column 1, and so on. Wrong counts, wrong types and mixed forms are compile-time errors.
+- Column-vector convention: for `A = [c0 ... c(N-1)]` and `v = (v0..v(N-1))`, `A * v = Σ_k c_k * v[k]`. Example `A = [[1,2],[3,4]]` (columns `(1,3)` and `(2,4)`), `v = (5,6)`: `A * v = (17, 39)`.
+- `v * A` treats `v` as a row vector: `(v*A)[j] = Σ_k v[k] * A[k][j]`; with the same values `(5,6)*A = (23, 34)`.
+- `(A*B)[k] = A * B[k]`; addition/subtraction and equality are componentwise; `s*A`, `A*s`, `A/s` scale every component; `transpose(A)[i][j] = A[j][i]`. No implicit transpose exists.
+- Physical layout is specified separately in Section 17; logical column-major does not by itself define bytes.
 
 ### 8.4 Arrays
 
@@ -448,7 +461,7 @@ let v: Vertex = Vertex {
 
 The compiler MUST validate that all required fields are initialized exactly once. The syntax shown above is the proposed normative form for v1.0; positional struct construction is not included in the initial profile.
 
-Array indexing is zero-based. The compiler MUST diagnose statically provable out-of-bounds accesses. Dynamic indices MUST be guarded by the program when their range is not provable. Validation builds SHOULD provide bounds instrumentation where the target permits it. Portable shader code MUST NOT rely on target-specific behavior for out-of-bounds access.
+Array indexing is zero-based. The compiler MUST diagnose statically provable out-of-bounds accesses. **Dynamic indices MUST be guarded by the compiler, not left to every shader author**: when a range cannot be proven, an out-of-range read yields the element type's zero value and an out-of-range write is discarded. A simple indexed initializer should be lowered to a zero-valued slot plus an `if` so the invalid load is not executed; an index nested in a larger expression may use a `select` guard whose discarded load is confined by target robustness, with a source-level warning in validation builds. Writes use an `if` around the memory operation. A check MAY be removed only when the compiler proves the access in range; validation builds MAY add instrumentation where the target permits it, but instrumentation MUST NOT introduce a barrier-diverging early exit. Portable shader code MUST NOT rely on target-specific behavior for out-of-bounds access: WGSL permits an invalid load to return the value of *any* bound-buffer location and warns that out-of-bounds access invalidates uniformity analysis, so target robustness alone does not satisfy this contract. User-written guards remain valid and useful for algorithmic correctness and performance, but are not a language requirement.
 
 ## 11. Control flow
 
@@ -692,13 +705,36 @@ Workgroup memory is declared at module scope with `var<workgroup>` and a fixed-s
 
 A workgroup barrier synchronizes invocations in the same workgroup. It must be reached uniformly by all active invocations in the workgroup according to the language's control-flow rules. A barrier placed in divergent control flow is invalid.
 
-The v1.0 specification must define memory visibility guarantees associated with each barrier. A control-only barrier and a memory barrier must not be conflated.
+The memory visibility contract is now defined; a control-only barrier and a memory barrier are not conflated:
+
+| Intrinsic | Execution scope | Memory semantics | Uniformity | WGSL mapping |
+|---|---|---|---|---|
+| `workgroup_barrier()` | workgroup | acquire-release visibility for workgroup memory | required | `workgroupBarrier()` |
+| `storage_barrier()` | workgroup | acquire-release visibility for storage memory | required | `storageBarrier()` |
+| `texture_barrier()` | workgroup | acquire-release visibility for handle memory | required | `textureBarrier()` (optional) |
+
+Uniformity analysis is conservative: compile-time constants, `workgroup_id`,
+`num_workgroups`, `workgroup_size` and uniform resource values are workgroup-uniform;
+`local_invocation_id`, `global_invocation_id`, `local_invocation_index` and values
+derived from them are invocation-varying. Arithmetic and comparisons are uniform
+only if all operands are; bindings and function calls propagate; uncertain cases
+are varying and a barrier in them is rejected. A `return`, `break` or `continue`
+on a path that can skip a later barrier is rejected. Compiler-generated bounds
+guards MUST NOT introduce such an exit: guard the individual memory operation.
+No portable device-wide barrier exists inside a dispatch; cross-workgroup phases
+require separate dispatches and host dependencies. A barrier is not an atomic and
+an atomic is not a barrier.
 
 ### 16.4 Atomics
 
 Atomic operations are available only on explicitly declared atomic-capable storage types, represented by `atomic<i32>` or `atomic<u32>`, and only for operations supported by the Portable Core profile. The minimum operation set should include load, store, exchange, compare-exchange, add, subtract, min, max, and bitwise operations where the target profile supports them.
 
-The stable specification must define memory scope and ordering. The initial portable profile should require workgroup- and device-scope behavior only where the target can guarantee it; subgroup-specific or broader scopes may require optional capabilities. No compiler may lower an atomic operation to a non-atomic sequence.
+The portable profile is now defined:
+
+- Types are `atomic<i32>` and `atomic<u32>` only. Operations guaranteed by Portable Core are `atomic_load`, `atomic_store`, `atomic_exchange`, `atomic_compare_exchange`, `atomic_add`, `atomic_sub`, `atomic_min`, `atomic_max`, `atomic_and`, `atomic_or`, `atomic_xor`. Read-modify-write operations return the previous value. `atomic_compare_exchange` returns `(old_value, exchanged)` and MAY fail spuriously; `exchanged == true` guarantees the store occurred.
+- Memory ordering is **relaxed only**. Atomicity is separate from ordering and from execution synchronization. Acquire, release, acq_rel and seq_cst names are NOT exposed by Portable Core; adding one requires a named capability and proof that every target advertising it implements the exact guarantee. Visibility comes from the barriers above. Scope is implied by address space (workgroup or storage); subgroup scope requires an optional capability. A device-scope atomic does not make arbitrary non-atomic memory visible.
+- No compiler may lower an atomic operation to a non-atomic sequence or silently weaken an order. A target that cannot implement a requested guarantee MUST be rejected with a source diagnostic naming the missing capability; the requirement MUST be preserved in artifact metadata.
+- WGSL maps these operations to `atomicLoad`, `atomicStore`, `atomicExchange`, `atomicCompareExchangeWeak`, `atomicAdd`, `atomicSub`, `atomicMin`, `atomicMax`, `atomicAnd`, `atomicOr`, `atomicXor`. WGSL atomics use Relaxed semantics and WGSL barriers use AcquireRelease semantics for their address spaces, which is the semantic intersection used here.
 
 ### 16.5 Barrier intrinsics
 
@@ -719,11 +755,17 @@ The final v1.0 layout rules must specify:
 - Which types are host-shareable and which are shader-local only.
 - Resource-space-specific layout constraints, including any stricter uniform-buffer layout.
 
-The recommended direction is a documented Rasm layout algorithm compatible with the canonical Slang lowering and implementable by host-side reflection tooling. WGSL-compatible layouts may be used for the Portable WGSL profile, but Rasm's semantic contract must not depend on an accidental compiler default.
+The layout algorithm is now normative and uses the WGSL host-shareable rules so the canonical Slang path and the restricted WGSL path agree. It MUST NOT depend on the host language's struct layout or an undocumented compiler default:
 
-`bool` should be treated as a logical shader type and should not be assumed to have a portable host-shareable representation. The initial ABI should either prohibit `bool` in host-shared structs or define an explicit fixed-width representation. The stable specification must choose one option and test it.
+- Scalars `i32`, `u32`, `f32`: align 4, size 4. `atomic<T>`: align 4, size 4.
+- `vec2<T>`: align 8, size 8; `vec3<T>`: align 16, size 12 (stride 16); `vec4<T>`: align 16, size 16.
+- `matN<f32>` is N columns with column stride `roundUp(align(vecN), size(vecN))`: `mat2` stride 8 / size 16 / align 8; `mat3` stride 16 / size 48 / align 16; `mat4` stride 16 / size 64 / align 16.
+- Array element stride is `roundUp(align(element), size(element))`; array align is element align and size is stride × N. In the `uniform` space, array align is `roundUp(16, element align)` and runtime-sized arrays are disallowed.
+- Struct members start at `roundUp(offset, align(member))`; struct align is the maximum member align (rounded up to 16 in `uniform`); struct size is `roundUp(end, align)`. Nested arrays and structs compose recursively.
+- `@align(n)` may only raise a member's alignment and `@size(n)` may only raise its occupied size; both MUST be validated against the space rules.
+- `bool` is prohibited in host-shareable structs and stage interfaces. It remains a logical value in private/function storage. No fixed-width host representation is promised.
 
-Explicit layout attributes such as `@align(n)` and `@size(n)` may be added, but they must be validated and may not contradict the resource-space layout rules.
+The canonical Slang invocation passes `-matrix-layout-column-major` explicitly because the Slang API default is row-major and the `slangc` CLI default is a legacy setting that may change. Reflected layouts MUST be validated against these rules.
 
 ## 18. Portability and capabilities
 
@@ -756,7 +798,7 @@ The stable specification must state the behavior of dynamic out-of-bounds access
 - Validation builds should additionally report instrumented out-of-range accesses where the target permits it.
 - Texture coordinates follow texture-operation semantics and must be specified separately; array bounds rules must not be assumed to define sampler behavior.
 
-A Rasm program must not assume memory is initialized unless it explicitly initializes it or the resource contract guarantees an initial value. Resource lifetime and host synchronization are governed by the host runtime, not by Rasm source semantics.
+An index expression is evaluated with ordinary Rasm arithmetic first (unsigned arithmetic still wraps modulo the type width; signed overflow, division by zero and invalid shift counts remain invalid program behavior), and the resulting value is then range-checked against `[0, length)` **before** any byte-offset calculation. Negative signed indices are out of range and are never reinterpreted as large unsigned indices. No checked-offset operation is introduced and general unsigned arithmetic is not changed to solve indexing. Workgroup memory is not implicitly zero-initialized: a read before a proven write is erroneous execution, and a compiler MUST NOT invent an initialization. Resource lifetime and host synchronization are governed by the host runtime, not by Rasm source semantics.
 
 ## 20. Floating-point and determinism
 
@@ -874,7 +916,7 @@ The project should maintain a conformance suite organized by language feature:
 - Reflection metadata golden tests.
 - Negative tests for every prohibited construct.
 
-For any language construct with multiple lowering paths, both paths must be compared against the same semantic tests. The test suite should include shader compilation with a pinned Slang version and at least one real runtime/device verification path for each claimed stable target profile.
+Conformance MUST additionally cover: static and dynamic index cases including negative signed indices, compound assignments and the final partial workgroup where out-of-range invocations still reach barriers; every portable atomic operation with compare-exchange result semantics and aliasing/access-mode negatives; barriers in branches and helper calls plus rejection of early returns before barriers; non-symmetric matrices for constructors, indexing, `A*v`, `v*A`, `A*B`, transpose and ABI offsets/strides compared with an independent CPU reference. WGSL guards must be checked so an out-of-range access never becomes an early exit. Results MUST be reported by verification tier: frontend, emitter/golden, Slang compile, WGSL validator/runtime, software emulation and real hardware; an unavailable SDK or device is SKIP, not PASS. For any construct with multiple lowering paths, both paths must be compared against the same semantic tests.
 
 ## 27. Implementation status and maturity labels
 
@@ -883,27 +925,32 @@ The implementation status must be reported separately from this specification. B
 - `SPEC.md` defines a broader intended language design including vectors, matrices, arrays, structs, enums, explicit conversions, control flow, resources, shader-stage attributes, modules, and capability gating.
 - `ROADMAP.md` dated 2026-11-28 reports a Tier-1 lexer/parser/type-checker and a limited lowering path to WGSL and HLSL-like Slang, while loops, `match`, textures, and modules remain incomplete.
 - `USAGE.md` describes the currently supported subset as structs with WGSL attributes, vertex/fragment functions, `let`/`mut`, assignment, `return`, vector constructors, arithmetic/comparisons, braced `if`/`else`, and explicit casts. It says pointers, loops, and textures are not yet supported.
-- The README's status text says Phase 0, which is inconsistent with the more detailed roadmap/usage status. Repository status documents should be reconciled so contributors and users have one accurate source of truth.
+- The README's status text says Phase 0, which is inconsistent with the more detailed roadmap/usage status. Repository status documents should be reconciled so contributors and users have one accurate source of truth. The RasmAra repository now carries a canonical `LANGUAGE_SPEC.md` and `DECISIONS.md`; this companion specification is synchronized to them. Tier-1 implements the guarded bounds subset, column-major matrix lowering, relaxed atomics and barriers on both WGSL and canonical Slang paths, runtime-sized storage arrays on WGSL, and rejects capabilities it does not implement; it does not claim full Rasm 1.0 conformance.
 
 These statements are a snapshot of repository documentation, not a claim that every listed feature was independently executed during preparation of this draft. Before release, the project should publish a machine-verifiable feature matrix generated from tests or maintained alongside the conformance suite.
 
-## 28. Open questions blocking stable 1.0
+## 28. Resolved decisions and remaining open questions
 
-1. Is the proposed newline-sensitive statement termination rule sufficiently deterministic for the parser, formatter, and editor tooling, or should semicolons be mandatory?
-2. What exact matrix multiplication and constructor rules should be normative, including operand order and vector/matrix dimension compatibility?
-3. What is the normative Rasm layout algorithm for uniform and storage resources, including `vec3`, matrix stride, array stride, and explicit `@align`/`@size` behavior?
-4. How should `bool` be represented in host-shareable structs, or should it be prohibited there?
-5. Can the proposed guarded out-of-bounds semantics be implemented efficiently and consistently across all supported Slang targets?
-6. What exact integer overflow, division-by-zero, shift, NaN/Inf, and floating-point contraction rules should be normative?
-7. Which compute memory and synchronization features belong in the initial Portable Core, and which must remain optional capabilities?
-8. What exact memory scope and ordering model should Rasm atomics expose in the first stable compute profile?
-9. What capability names and versioning scheme should be stable across different backend APIs?
-10. Should modules be part of Rasm 1.0, or deferred until a deterministic module/package resolution design is ready?
-11. Which texture sample types, formats, dimensions, and sampler modes belong in the initial graphics profile?
-12. Does Rasm need specialization constants in v1.0, or can they be deferred?
-13. What standalone distribution, API, and versioning policy will make the Rasm compiler independently usable and maintainable outside RasmAra?
+Resolved (semantic questions that change program results or binary layouts):
 
-A stable 1.0 specification MUST resolve all semantic questions that can change program results or binary layouts. Purely editorial or tooling questions may be deferred.
+- **RESOLVED (2):** Matrix convention, constructors and multiplication are normative in Section 8.3: column-major columns, diagonal scalar constructor, column-major component order, `A*v = Σ c_k v[k]`, `v*A` row-vector form, explicit `(A*B)[k] = A*B[k]`.
+- **RESOLVED (3):** The layout algorithm is normative in Section 17, including vec3 padding, matrix stride, array stride and `@align`/`@size` validation.
+- **RESOLVED (4):** `bool` is prohibited in host-shareable structs and stage interfaces; no fixed-width host representation is promised.
+- **RESOLVED (5):** Guarded zero-read/discard-write indexing is a compiler contract in Sections 10 and 19. The contradiction between program guards and compiler guards is gone: compiler-generated guards are required; user guards are optional. Guards target the individual operation, never an early exit before a barrier.
+- **RESOLVED (6):** Integer overflow, division by zero, shifts and float contraction follow Section 9.3; index evaluation uses those rules before a separate range check.
+- **RESOLVED (7, 8):** Portable Core has relaxed atomics with workgroup/storage scopes implied by address space; visibility comes from defined barriers. Stronger orders and subgroup scope are named capabilities, never silent weakenings.
+- **RESOLVED (9):** Capability names (`slang_atomics`, `slang_sync`, `slang_matrix_components`, `atomic_cas_struct`, `atomic_order_strong`, `subgroup_scope`, `f16_matrix`, `f64_matrix`, `texture_storage`, `runtime_array`) and artifact schema version 2 are the metadata contract.
+
+Still open (editorial, tooling, or requiring external validation):
+
+- Newline-sensitive statement termination versus mandatory semicolons for formatter/editor determinism.
+- Module/package resolution and whether modules are in 1.0.
+- Texture sample types, formats, dimensions and sampler modes for the graphics profile.
+- Specialization constants in 1.0.
+- Standalone compiler distribution, API and versioning outside RasmAra.
+- Cross-target efficiency validation of guarded indexing, and real-device compute conformance for the portable atomics/barriers profile.
+
+A stable 1.0 specification MUST resolve all remaining semantic questions that can change program results or binary layouts. Purely editorial or tooling questions may be deferred.
 
 ## 29. References
 
