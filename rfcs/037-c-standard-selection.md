@@ -1,6 +1,6 @@
 - Topic Name: c-standard-selection
 - Start Date: 2026-12-06
-- RFC PR: [vlang/rfcs#00000](https://github.com/vlang/rfcs/pull/00000)
+- RFC PR: [vlang/rfcs#40](https://github.com/vlang/rfcs/pull/40)
 - V Issue: [vlang/v#33326](https://github.com/vlang/v/issues/33326)
 
 # Summary
