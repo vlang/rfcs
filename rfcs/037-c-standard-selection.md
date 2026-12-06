@@ -116,11 +116,16 @@ extension mode.
 - **Drop strict ISO entirely:** rejected; users need a way to know when their
   code cannot be compiled strictly.
 
-## Unresolved questions
+## Implemented follow-ups
 
-- Should `$if c_std` become a public compile-time query for library authors?
-- Should `-strict-c` enforce ISO across third-party sources too?
-- Should `-cxx-std` reuse the same preference and cache-key machinery?
+- `$if c_std == 'c11'` is a public compile-time query for library authors
+  (vlang/v#33343), folded at parse time from `Preferences`.
+- `-strict-c` (vlang/v#33344) is a shortcut for `-c-extensions=iso` plus
+  `-error-c-std-downgrade`, enforcing the selected standard across all C
+  sources and refusing compiler downgrades.
+- `-cxx-std` (vlang/v#33345) selects the C++ standard for helper objects,
+  reusing the same validation, `Preferences` and cache-key machinery. The
+  default remains `gnu++17`.
 
 ## Migration
 
