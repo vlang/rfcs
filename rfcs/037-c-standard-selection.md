@@ -100,9 +100,10 @@ extension mode.
 
 ## Drawbacks
 
-- Strict C89 currently builds with gcc/clang but `-pedantic-errors` is not yet
-  clean: compound literals, designated initializers, `long long`, `bool` and
-  mixed declarations still need ISO fallbacks.
+- Strict C89 currently builds with gcc/clang but `-pedantic-errors` cannot be
+  clean: C90 has no 64-bit integer type, while V emits `i64`/`u64` as
+  `long long`. The practical strict-C89 bar is therefore `-std=c89` without
+  `-pedantic-errors`; a pedantic bar should target C99 or later.
 - A strict ISO build can fail where a GNU-only runtime feature has no
   fallback; the diagnostic points at the construct and offers GNU mode.
 - The GNU extension inventory is large; fallbacks land incrementally.
