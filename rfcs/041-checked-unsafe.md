@@ -1,7 +1,7 @@
 - Topic Name: `checked_unsafe`
 - Start Date: 2026-12-15
-- RFC PR: [vlang/rfcs#00000](https://github.com/vlang/rfcs/pull/00000)
-- V Issue: [vlang/v#00000](https://github.com/vlang/v/issues/00000)
+- RFC PR: [vlang/rfcs#41](https://github.com/vlang/rfcs/pull/41)
+- V Issue: [vlang/v#34304](https://github.com/vlang/v/issues/34304)
 
 # Summary
 
