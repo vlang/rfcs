@@ -1,8 +1,8 @@
 - Topic Name: `partial_evaluation`
 - Start Date: 2026-12-16
-- RFC PR: [vlang/rfcs#00000](https://github.com/vlang/rfcs/pull/00000)
-- V Issue: [vlang/v#00000](https://github.com/vlang/v/issues/00000)
-- RFC ID: `RFC-XXXX` (assigned by the RFC editors)
+- RFC PR: [vlang/rfcs#43](https://github.com/vlang/rfcs/pull/43)
+- V Issue: [vlang/v#34505](https://github.com/vlang/v/issues/34505)
+- RFC ID: `RFC-0043` (derived from the RFC PR number; the editors may renumber)
 - Status: Draft
 - Author: @metif12
 - Involved modules: `cmd/v`, `cmd/tools/vspecialize`, `v.pref`, `v.transform`, `v.markused`,
