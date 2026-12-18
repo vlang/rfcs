@@ -5,20 +5,18 @@
 
 # Summary
 
-This RFC proposes an optional, backend-independent integration model for heterogeneous compute in V. V remains the host language: it discovers devices, owns and transfers resources, builds compute pipelines, submits work, and synchronizes execution through ordinary V APIs. Device programs are authored in dedicated shader languages and compiled by their own toolchains rather than by extending V syntax or adding a GPU-specific subset of the V language.
+This RFC proposes an optional, backend-independent integration model for heterogeneous compute in V. V remains the host language: it discovers devices, owns and transfers resources, builds compute pipelines, submits work, and synchronizes execution through ordinary V APIs. Device programs are authored in existing shader languages and compiled by their own toolchains rather than by extending V syntax or adding a GPU-specific subset of the V language.
 
-The proposal defines two complementary shader frontends:
+The proposal accepts two shader source languages:
 
-1. **RasmShader (`.rasm`)**: a small, statically typed, V-flavored shader language intended to be the approachable and portable default for common graphics and compute workloads. RasmShader is a frontend, not a new GPU backend. Its canonical lowering target is Slang, with direct lowering to a portable target such as WGSL allowed for a demonstrably equivalent subset.
-2. **Slang (`.slang`)**: an advanced, full-featured shader language and compiler path for users who need richer language features, specialized GPU capabilities, or direct control over target-specific compilation.
+1. **Slang (`.slang`)**: the primary shader language and compiler path, covering portable and target-specific needs with one mature toolchain.
+2. **WGSL (`.wgsl`)**: the standardized WebGPU shading language, accepted as a portable source for projects that target WebGPU or a WGSL-consuming toolchain.
 
-The RasmShader language itself is defined separately in [the RasmShader Language Definition RFC](000-rasmshader-language.md) and its [companion specification](000-rasmshader-language-spec.md). This RFC defines only the V-side integration contract.
-
-Both frontends produce device artifacts plus versioned reflection metadata consumed by a V-side runtime. An optional project manifest, provisionally named `.vcompute`, describes shader sources, entry points, build variants, target profiles, and compiler settings. It is a build description, not another shader language.
+No new shader language is introduced. Both sources produce device artifacts plus versioned reflection metadata consumed by a V-side runtime. An optional project manifest, provisionally named `.vcompute`, describes shader sources, entry points, build variants, target profiles, and compiler settings. It is a build description, not another shader language.
 
 Tensor-graph accelerators such as TPU are explicitly separate from thread-oriented GPU kernels. They may later be integrated through a graph-oriented API and a representation/runtime such as StableHLO and OpenXLA, but they are not part of the initial GPU integration contract.
 
-The design must not require changes to ordinary V syntax, a V-native `gpu_kernel` declaration, a V-owned GPU IR, or mandatory dependencies on Slang, RasmShader, CUDA, LLVM, MLIR, or a vendor SDK. All accelerator tooling remains optional for ordinary V programs.
+The design must not require changes to ordinary V syntax, a V-native `gpu_kernel` declaration, a V-owned GPU IR, or mandatory dependencies on Slang, WGSL tooling, CUDA, LLVM, MLIR, or a vendor SDK. All accelerator tooling remains optional for ordinary V programs.
 
 # Motivation
 
@@ -31,7 +29,7 @@ A design that embeds GPU kernels directly in V has significant costs:
 - Reusing V syntax would not remove the need to model GPU-specific resources, address spaces, workgroups, barriers, atomics, and target capabilities.
 - Adding a dedicated GPU IR would expand the compiler's scope even though mature shader languages and compilers already exist.
 
-Dedicated shader languages have already solved much of this problem. Slang provides a modern shader language, compiler, target support, and reflection APIs. RasmShader proposes a smaller V-flavored surface that can lower to Slang, preserving Slang's downstream compiler ecosystem while providing a simpler entry point for common use cases.
+Dedicated shader languages have already solved much of this problem. Slang provides a modern shader language, compiler, multi-target support, and reflection APIs. WGSL provides a standardized portable language for WebGPU. V does not need to define another shader language in order to integrate device execution.
 
 The V-side problem is therefore primarily one of **integration and contracts**, not inventing another shader backend:
 
@@ -47,7 +45,7 @@ The V-side problem is therefore primarily one of **integration and contracts**, 
 - Define an optional V-facing integration model for GPU compute workloads.
 - Keep V as the host language and avoid introducing GPU-specific declarations into ordinary V source files.
 - Support separate shader source files and external shader compilers.
-- Treat RasmShader and Slang as complementary frontends rather than competing backends.
+- Use existing shader languages: Slang as the primary source and WGSL as the portable WebGPU source.
 - Define a versioned, frontend-neutral reflection/metadata contract for host-side validation and pipeline creation.
 - Make device memory, transfers, dispatch, and synchronization explicit.
 - Allow multiple runtime backends while exposing their non-uniform capabilities honestly.
@@ -62,8 +60,8 @@ This RFC does not propose:
 - Adding a `gpu_kernel` attribute or another GPU-specific declaration to the V language.
 - Making V functions directly compilable as GPU kernels.
 - Defining a device-compatible subset of V.
-- Implementing a new shader language or a new GPU backend inside the V compiler.
-- Requiring Slang or RasmShader for projects that do not use shader programs.
+- Implementing a new shader language or a new GPU backend inside the V compiler; device code uses existing languages such as Slang or WGSL.
+- Requiring Slang or WGSL tooling for projects that do not use shader programs.
 - Replacing Vulkan, WebGPU, CUDA, HIP, Metal, Direct3D, OpenCL, or their native APIs.
 - Guaranteeing identical features, performance, precision, or scheduling behavior across backends.
 - Defining a complete graphics/rendering API. Existing graphics libraries may use the same shader integration and runtime contracts.
@@ -78,8 +76,8 @@ A V application contains ordinary V host code and separate shader source files. 
 
 The initial supported source choices are:
 
-- `.rasm` for the simpler RasmShader frontend.
-- `.slang` for direct Slang authoring.
+- `.slang` for the primary Slang path.
+- `.wgsl` for direct WebGPU shading language sources.
 
 The source language is selected by the file type or an explicit manifest declaration. The application does not need to know how the source is lowered internally. Both sources are compiled into target-specific artifacts and a common metadata format.
 
@@ -93,8 +91,9 @@ my_project/
     compute/
         project.vcompute
         kernels/
-            vector_add.rasm
+            vector_add.slang
             advanced_reduction.slang
+            portable_blit.wgsl
 ```
 
 The `.vcompute` manifest is optional. It is useful when a project has multiple shaders, entry points, targets, variants, or compiler options. A project with a single shader may be able to rely on V build configuration or an explicit source-loading API instead.
@@ -106,20 +105,23 @@ The following is illustrative TOML. The exact filename, syntax, and field names 
 ```toml
 version = 1
 
-[compute]
-default_frontend = "rasm"
-
 [[program]]
 name = "vector_add"
-source = "kernels/vector_add.rasm"
+source = "kernels/vector_add.slang"
 entries = ["vector_add"]
-targets = ["wgsl"]
+targets = ["spirv"]
 
 [[program]]
 name = "advanced_reduction"
 source = "kernels/advanced_reduction.slang"
 entries = ["reduce_sum"]
-targets = ["spirv"]
+targets = ["spirv", "wgsl"]
+
+[[program]]
+name = "portable_blit"
+source = "kernels/portable_blit.wgsl"
+entries = ["main"]
+targets = ["wgsl"]
 ```
 
 The manifest describes build inputs and intended outputs. It does not replace the source-language syntax, runtime API, or V module system.
@@ -169,35 +171,15 @@ The API should make resource ownership and synchronization visible. It must not 
 
 The host API may support named bindings, reflected binding indices, or generated typed binding wrappers. The implementation should prefer compile-time or build-time validation when metadata is available, while retaining runtime validation for dynamically selected programs and devices.
 
-## 4. Choosing RasmShader or Slang
+## 4. Choosing a shader source language
 
-RasmShader is intended for the common case: a compact, statically typed, V-flavored language with a deliberately limited feature set and predictable portability. It should remain smaller than Slang. Its purpose is not to reproduce every Slang feature.
+Slang is the primary path. It is a full-featured shader language with a mature compiler, multiple code-generation targets, and a reflection API. It is the right default when the project needs native targets, advanced language features, or target-specific control.
 
-Slang is the advanced path. Users can author `.slang` files directly when they need features outside the RasmShader profile, vendor-specific capabilities, advanced type-system facilities, specialized shader stages, or Slang's own compiler and reflection ecosystem.
+WGSL is the portable path. It is the standardized shading language of WebGPU and the natural source for projects that already target WebGPU or a WGSL-consuming toolchain. It is deliberately narrower than Slang and does not express every native GPU capability, so it does not replace Slang for native backends.
 
 Both source choices must integrate with the same V-side resource and pipeline concepts where the selected runtime backend can represent the compiled artifact. A shared host API does not imply that every shader can target every backend.
 
-## 5. RasmShader's relationship to Slang
-
-RasmShader should be treated as a frontend, not as a new backend or a replacement for Slang's optimizer and target ecosystem.
-
-The preferred compilation path is:
-
-```text
-.rasm source
-    -> RasmShader frontend
-    -> validated RasmShader representation
-    -> Slang source or Slang compiler input
-    -> Slang compiler
-    -> target artifact
-    -> V compute metadata
-```
-
-For a restricted subset, a direct lowering path to WGSL may be used as an optimization or bootstrap path, but only if it is covered by conformance tests proving semantic equivalence with the canonical lowering path. Direct WGSL generation must not become a second independently evolving semantics for RasmShader.
-
-RasmShader is currently specified and prototyped in the RasmAra project. This RFC does not make the whole RasmAra library a dependency of V, nor does it assume that every RasmShader feature in its specification is already implemented. If RasmShader is adopted as a supported frontend, its compiler must be independently reusable, versioned, testable, and distributable without requiring the RasmAra rendering library.
-
-## 6. Tensor accelerators are a separate model
+## 5. Tensor accelerators are a separate model
 
 Thread-oriented GPU compute and tensor-graph accelerators should not be forced into one kernel language. GPU compute typically exposes explicit workgroups, resource bindings, and dispatch. TPU-class execution commonly consumes a tensor program or computation graph that is compiled for a target runtime.
 
@@ -210,7 +192,7 @@ A future V tensor API may use a graph representation and a toolchain such as Sta
 The implementation should separate five responsibilities:
 
 1. **V host API**: resource ownership, buffer allocation, data transfers, command recording, pipeline creation, dispatch, synchronization, and error reporting.
-2. **Shader frontends**: RasmShader and Slang source parsing/compilation. These are not part of the V language parser.
+2. **Shader frontends**: Slang and WGSL source compilation. These are not part of the V language parser.
 3. **Build integration**: tool discovery, compiler invocation, target selection, dependency tracking, caching, and packaging of device artifacts.
 4. **Reflection and ABI metadata**: a versioned frontend-neutral representation of entry points, resource bindings, data layouts, workgroup requirements, and required capabilities.
 5. **Runtime backends**: execution APIs such as WebGPU/wgpu, Vulkan, CUDA, HIP, or Metal, selected and linked independently where practical.
@@ -233,32 +215,9 @@ A frontend must be able to provide the following information for each compiled p
 
 The frontend contract should not require every compiler to expose the same source-language features. It requires enough metadata for V to validate and bind the resulting artifact safely.
 
-## 3. RasmShader frontend
+## 3. Slang frontend
 
-RasmShader is the simple frontend candidate. Its current language design is documented by the RasmAra `SPEC.md`, section 4. The design includes a V-flavored syntax, explicit conversions, scalar/vector/matrix/array types, structs, enums, attributes for shader stages and resource bindings, and a restricted Tier 1 model. Direct Slang authoring is the advanced tier.
-
-The RasmAra specification includes `@compute`, `@builtin`, `@group`, and `@binding` in its planned attribute model. However, the current implementation status must be distinguished from the intended language design. The RasmAra roadmap reports a Tier 1 lexer/parser/type-checker and lowering to WGSL and HLSL-like Slang for a limited subset; loops, `match`, textures, and modules are still listed as incomplete. Therefore this RFC does not assume that a production-ready RasmShader compute profile already exists.
-
-Before RasmShader can be considered a supported V compute frontend, its specification and implementation need a defined compute profile, including at least:
-
-- A compute entry-point stage.
-- Workgroup-size declaration and validation.
-- Builtins for global invocation ID, local invocation ID, workgroup ID, and other agreed execution indices.
-- Storage-buffer declarations with explicit read/write access.
-- Uniform/constant resources and resource-binding rules.
-- Workgroup/shared memory where supported by the selected portable profile.
-- Atomic operations and barriers with defined scope and memory semantics.
-- A clear mapping of shader data types and struct layouts to the selected target ABI.
-- Capability requirements for features that are not part of the portable baseline.
-- Diagnostics for unsupported language features and backend capability mismatches.
-
-These requirements should be developed in the RasmShader project and reviewed there. This V RFC defines what V integration needs from the frontend; it does not attempt to freeze all RasmShader syntax or govern its independent release process.
-
-The initial RasmShader profile should prefer explicit, fixed-width numeric types, explicit conversions, statically knowable layouts, and a limited control-flow model. It should not grow merely to match Slang feature-for-feature. More advanced needs should use Slang directly.
-
-## 4. Slang frontend
-
-Slang is both a shader language and a compiler toolchain. It is the advanced source path and the preferred canonical lowering target for RasmShader.
+Slang is both a shader language and a compiler toolchain. It is the primary source path.
 
 The integration may use:
 
@@ -266,9 +225,25 @@ The integration may use:
 - The Slang compilation API when the build tool needs programmatic control over sessions, targets, modules, entry points, or reflection.
 - A small optional helper executable or binding layer if needed to isolate the Slang SDK from the V compiler and runtime.
 
-The implementation must not assume that invoking `slangc` alone automatically makes all reflection data available to V. Slang's reflection workflow is exposed through its compilation API; the exact mechanism for producing V-consumable metadata must be selected and tested. It may use the Slang API directly or a dedicated helper that emits the common metadata format.
+The implementation must not assume that invoking `slangc` alone automatically makes all reflection data available to V. Slang's reflection workflow is exposed through its compilation API (`IComponentType::getLayout()` and the entry-point layout types); the exact mechanism for producing V-consumable metadata must be selected and tested. It may use the Slang API directly or a dedicated helper that emits the common metadata format.
 
-Target and feature support is version-dependent. A frontend must report the exact Slang version and selected target profile. Experimental or incomplete targets must not be advertised as stable merely because Slang can emit some form of source or intermediate output for them.
+Target and feature support is version-dependent. Slang can emit HLSL, SPIR-V/GLSL, Metal, WGSL, CUDA, and CPU code, but the maturity of each target differs and changes between releases. In particular, WGSL output from Slang should be treated as experimental until its status is independently verified. A frontend must report the exact Slang version and selected target profile. Experimental or incomplete targets must not be advertised as stable merely because Slang can emit some form of source or intermediate output for them.
+
+## 4. WGSL frontend
+
+WGSL is the shading language of WebGPU and is standardized by the W3C. Accepting `.wgsl` sources is not an extension to the language: it lets projects that already author portable WebGPU shaders reuse the same host API and metadata contract.
+
+A WGSL frontend must:
+
+- Parse and validate the module against the WGSL specification.
+- Extract entry points, stages, workgroup size, and resource bindings.
+- Produce a target artifact for the WebGPU path, or for another target only through an explicitly tested translation toolchain.
+- Report the validator/translator identity and version together with the selected target profile.
+- Preserve source locations in diagnostics.
+
+WGSL reflection must come from the toolchain used for validation or translation. Whether that is the WebGPU implementation itself, a standalone WGSL translator, or a helper process is an implementation choice that must be documented and tested. The frontend must not silently drop bindings that the source declares.
+
+WGSL's feature model is deliberately constrained. Shaders that rely on native-only capabilities must be rejected for the WebGPU profile with a capability diagnostic rather than compiled into something with different semantics.
 
 ## 5. Common artifact and reflection metadata
 
@@ -377,7 +352,7 @@ A runtime backend implements the host-side resource and submission contract for 
 - **Artifact target** answers: what compiled representation is produced?
 - **Runtime backend** answers: how is the artifact loaded and executed on a device?
 
-The implementation must not conflate these axes. For example, RasmShader may lower to Slang, Slang may produce SPIR-V, and a Vulkan backend may load that SPIR-V. Another build may produce WGSL and use a WebGPU backend.
+The implementation must not conflate these axes. For example, Slang may produce SPIR-V and a Vulkan backend may load that SPIR-V. Another build may produce WGSL from Slang, or accept WGSL directly, and use a WebGPU backend. A WGSL source may also be translated to another target only when that path is explicitly tested.
 
 A backend must expose capabilities and limits, including (where applicable): workgroup dimensions, workgroup memory, supported numeric types, atomic operations, subgroup features, timestamp support, texture/storage formats, and optional specialized instructions.
 
@@ -392,7 +367,7 @@ Native CUDA, HIP, Vulkan, and Metal integrations may be added incrementally. The
 The build integration is responsible for:
 
 - Discovering optional frontend/compiler tools.
-- Selecting the frontend from the source extension or an explicit manifest field.
+- Selecting the frontend from the source extension (`.slang` or `.wgsl`) or an explicit manifest field.
 - Passing explicit target profiles, defines, include paths, and compiler options.
 - Tracking shader sources, imported modules, compiler versions, target profiles, and options as build dependencies.
 - Producing target artifacts and versioned metadata.
@@ -421,20 +396,12 @@ A future tensor subsystem may define:
 
 That subsystem may share device discovery, allocation, synchronization, and result handling with the GPU runtime when the semantics align. It must not be forced through the shader metadata schema or shader pipeline model. TPU support should be handled by a separate follow-up RFC.
 
-## 11. Relationship to RasmAra
-
-RasmAra is a V graphics/game library whose current specification describes Slang as its primary shader toolchain and RasmShader as a simpler frontend that lowers to Slang, with an optional direct WGSL path for a trivial subset. Its `ROADMAP.md` reports a Tier 1 RasmShader compiler prototype that lowers a limited subset to WGSL and HLSL-like Slang; the roadmap also lists loops, `match`, textures, and modules as incomplete at the time this RFC was prepared.
-
-This is relevant prior work, not a dependency decision. The V ecosystem should not require users to install the RasmAra graphics library in order to compile RasmShader. If the community wants RasmShader as a supported frontend, the compiler should be packaged and versioned independently or exposed through a stable standalone tool/library interface. The compiler's governance, release cadence, and compatibility policy must be explicit before it becomes a required part of any V distribution.
-
-The runtime integration should also avoid duplicating graphics APIs already provided by libraries such as RasmAra. A common compute contract can be used by multiple libraries, while each library remains free to expose a higher-level rendering or simulation API.
-
-## 12. Diagnostics and tooling
+## 11. Diagnostics and tooling
 
 Diagnostics should preserve source-language identity and source locations through the compilation pipeline. A diagnostic should indicate whether it originated in:
 
-- RasmShader parsing or type checking.
 - Slang compilation.
+- WGSL validation or translation.
 - Target lowering or validation.
 - Reflection/metadata generation.
 - V host-side ABI or resource validation.
@@ -451,12 +418,12 @@ A backend or frontend must not be called fully supported solely because it can e
 - Execution on a software or emulated device.
 - Execution verified on real hardware.
 
-## 13. Testing and conformance
+## 12. Testing and conformance
 
 Testing should be split into independently testable layers:
 
 1. **Build tests**: tool discovery, deterministic invocation, caching, dependency tracking, and cross-compilation.
-2. **Frontend tests**: valid/invalid RasmShader programs, supported Slang programs, and source-location diagnostics.
+2. **Frontend tests**: valid/invalid Slang and WGSL programs, and source-location diagnostics.
 3. **Metadata tests**: stable schema, reflection correctness, layout, resource access, and target requirements.
 4. **Host API tests**: allocation, copies, command recording, event ordering, error paths, and resource lifetime, using mocks or a software backend where appropriate.
 5. **Backend tests**: pipeline creation, dispatch, synchronization, and readback on each claimed backend.
@@ -468,13 +435,13 @@ At minimum, the first compute milestone should include vector addition, a reduct
 
 # Drawbacks
 
-- Users must learn or maintain another language for device code. This is intentional, but it means shader authoring is not pure V.
+- Users must learn or maintain a shader language for device code. This is intentional, but it means shader authoring is not pure V.
 - External shader compilers add toolchain installation, versioning, packaging, and CI complexity.
-- RasmShader is an additional language project whose implementation and specification must be maintained. Its V-like syntax does not make it free to implement.
-- Slang's target support and feature maturity vary by backend and release. A frontend that compiles does not guarantee that a given runtime can execute the output.
+- Supporting two source languages means two frontends to test, document, and keep consistent in diagnostics and reflection.
+- Slang's target support and feature maturity vary by backend and release. A frontend that compiles does not guarantee that a given runtime can execute the output, and Slang's WGSL output is not yet stable.
+- WGSL is deliberately narrower than native GPU models, so portable shaders may need a different implementation than a native-target shader.
 - Reflection and ABI metadata form a compatibility boundary that must be versioned and tested carefully.
 - A shared runtime API can hide important differences between devices if it is designed as a lowest-common-denominator abstraction.
-- Maintaining both a simple frontend and an advanced frontend increases documentation and testing requirements.
 - A manifest file may become unnecessary configuration if its scope is not kept small and optional.
 - This proposal does not provide automatic CPU/GPU offloading or automatic data movement; programmers remain responsible for explicit transfers and dispatch.
 - Tensor/TPU support remains a separate and substantial project.
@@ -485,28 +452,17 @@ At minimum, the first compute milestone should include vector addition, a reduct
 
 A V-native kernel model would require a device subset, new compiler analysis, a kernel call-graph checker, a device IR or direct code generators, and ongoing semantic coordination across targets. That cost is not justified when mature shader languages and compilers already exist. Keeping device code external also avoids adding GPU-specific syntax or limitations to the V language itself.
 
-## Why both RasmShader and Slang?
+## Why Slang as the primary language?
 
-They serve different audiences and should not be treated as mutually exclusive:
+Slang is a mature, actively developed shader language with generics, interfaces, modules, multiple code-generation targets, and a reflection API exposed through its compilation interface. It covers portable and advanced needs in one toolchain, so V does not have to define, implement, or maintain a shader language of its own. Its compilation API can also provide the structured reflection metadata that the host integration needs.
 
-- RasmShader offers a small, statically typed, V-flavored language for common portable shader tasks.
-- Slang offers a richer language and direct access to advanced compiler features and target-specific capabilities.
+## Why accept WGSL as a second source?
 
-RasmShader should lower to Slang rather than reimplementing optimization and target code generation. Direct lowering to WGSL may be retained for a small subset only when it is tested against the canonical lowering path.
-
-If RasmShader cannot reach an independently maintainable compiler and a sufficiently complete compute profile, V should still be able to proceed with Slang-only integration. The architecture must not block the runtime on RasmShader's maturity.
-
-## Why not Slang only?
-
-Slang-only is the simplest initial integration and is a valid fallback. It does not provide the smaller, V-flavored frontend that RasmShader is designed to offer. Supporting RasmShader as an optional frontend can improve approachability without changing the V compiler, provided it remains independently versioned and does not become a mandatory dependency.
-
-## Why not RasmShader only?
-
-A deliberately small language cannot reasonably expose every feature of an advanced shader compiler. Users need an escape hatch for advanced features, specialized stages, and backend-specific capabilities. Slang is that escape hatch and also the canonical lowering target for RasmShader.
+WGSL is the standardized shading language of WebGPU and the natural source for the portable WebGPU path. Accepting it costs no language design: the language is specified by the W3C and implemented by multiple toolchains. It gives users a path that does not require the Slang toolchain and keeps the WebGPU backend honest about what it can execute. It is narrower than Slang, so Slang remains the primary path for native targets.
 
 ## Why not a custom VCompute language or `.vcompute` as the language?
 
-A new shader language would duplicate existing language and compiler work. `.vcompute` should be a manifest/build description only; shader code remains in `.rasm` or `.slang` files.
+A new shader language would duplicate existing language and compiler work. `.vcompute` should be a manifest/build description only; shader code remains in `.slang` or `.wgsl` files.
 
 ## Why not rely only on foreign-function bindings?
 
@@ -522,13 +478,12 @@ Tensor compilers consume graph-level operations and apply optimizations that are
 
 ## What if no RFC is accepted?
 
-V applications can continue to use native bindings, and libraries such as RasmAra can continue to manage their own shader compilation and runtime integration. The cost is a fragmented ecosystem with repeated build, metadata, binding, and error-handling work across libraries.
+V applications can continue to use native bindings, and graphics/compute libraries can continue to manage their own shader compilation and runtime integration. The cost is a fragmented ecosystem with repeated build, metadata, binding, and error-handling work across libraries.
 
 # Prior art
 
-- **Slang**: shader language and compiler with multiple code-generation targets, a compilation API, and reflection support. It is the proposed advanced frontend and canonical lowering target for RasmShader. See the [Slang User's Guide](https://docs.shader-slang.org/en/stable/external/slang/docs/user-guide/index.html), [Compilation API](https://docs.shader-slang.org/en/latest/compilation-api.html), and [Reflection API](https://docs.shader-slang.org/en/stable/external/slang/docs/user-guide/09-reflection.html).
-- **RasmShader / RasmAra**: a V-flavored shader language design and prototype. Its specification explicitly chooses a frontend that lowers to Slang, with direct WGSL lowering considered for a trivial subset. The current state and limitations should be tracked from the [RasmAra SPEC](https://github.com/mahdirir/RasmAra/blob/master/SPEC.md), [ROADMAP](https://github.com/mahdirir/RasmAra/blob/master/ROADMAP.md), and [USAGE](https://github.com/mahdirir/RasmAra/blob/master/USAGE.md).
-- **WGSL and WebGPU**: a portable shader language and host API suitable for a portable baseline, with a deliberately constrained feature model. See the [WGSL specification](https://www.w3.org/TR/WGSL/) and [WebGPU specification](https://www.w3.org/TR/webgpu/).
+- **Slang**: shader language and compiler with multiple code-generation targets, a compilation API, and reflection support. It is the proposed primary source language. See the [Slang User's Guide](https://docs.shader-slang.org/en/stable/external/slang/docs/user-guide/index.html), [Compilation API](https://docs.shader-slang.org/en/latest/compilation-api.html), and [Reflection API](https://docs.shader-slang.org/en/stable/external/slang/docs/user-guide/09-reflection.html).
+- **WGSL and WebGPU**: a portable shader language and host API suitable for a portable baseline, with a deliberately constrained feature model. WGSL is the proposed second source language. See the [WGSL specification](https://www.w3.org/TR/WGSL/) and [WebGPU specification](https://www.w3.org/TR/webgpu/).
 - **wgpu-native**: a native implementation of the WebGPU API with a C-facing integration path that may reduce the effort of an initial V runtime backend. See [wgpu-native](https://github.com/gfx-rs/wgpu-native).
 - **CUDA and HIP**: native GPU programming platforms that demonstrate explicit device execution, memory management, and vendor-specific capabilities. See the [CUDA Programming Guide](https://docs.nvidia.com/cuda/cuda-c-programming-guide/) and [HIP documentation](https://rocm.docs.amd.com/projects/HIP/en/latest/).
 - **Vulkan and SPIR-V**: lower-level graphics/compute APIs and an intermediate binary format that provide control beyond a portable WebGPU profile. See [Vulkan](https://www.khronos.org/vulkan/) and [SPIR-V](https://www.khronos.org/spir/).
@@ -541,13 +496,13 @@ V applications can continue to use native bindings, and libraries such as RasmAr
 1. Should the stable host API be part of `vlib`, or should the RFC define only an integration contract that independent V packages can implement?
 2. What is the smallest useful stable runtime abstraction shared by WebGPU and native APIs without hiding important differences?
 3. Should the first backend be `wgpu-native`/WebGPU, Vulkan/SPIR-V, or a deliberately narrow Slang-only prototype against an existing runtime?
-4. What exact RasmShader compute features and ABI rules are required before it can be called a supported compute frontend?
-5. Should RasmShader be an officially recommended frontend, an optional community frontend, or remain external until its compiler has an independent release and governance model?
-6. What is the appropriate ownership and maintenance boundary between the RasmShader compiler and the RasmAra project?
-7. Should `.vcompute` be a standalone optional manifest, a section in `v.mod`, or a build-system feature that does not introduce a new file format?
-8. What serialization format and compatibility policy should be used for common reflection metadata?
-9. Should the first implementation support only offline compilation, or should it also expose an explicit runtime compilation mode?
-10. How should Slang reflection be obtained and packaged: direct use of the Slang compilation API, a helper process, or generated metadata during build?
+4. Should `.vcompute` be a standalone optional manifest, a section in `v.mod`, or a build-system feature that does not introduce a new file format?
+5. What serialization format and compatibility policy should be used for common reflection metadata?
+6. Should the first implementation support only offline compilation, or should it also expose an explicit runtime compilation mode?
+7. How should Slang reflection be obtained and packaged: direct use of the Slang compilation API, a helper process, or generated metadata during build?
+8. How should WGSL reflection be obtained, and which WGSL validator/translator should be the baseline?
+9. Should WGSL sources be limited to the WebGPU backend, or translated to other targets when an explicitly tested path exists?
+10. Which Slang version and target profiles should be the baseline for the initial implementation?
 11. Which host/device data types and struct layouts should be part of the initial ABI contract?
 12. How should typed resource bindings be generated or checked without requiring V's compiler to understand shader-language syntax?
 13. What should the initial portable capability profile guarantee?
@@ -557,7 +512,6 @@ V applications can continue to use native bindings, and libraries such as RasmAr
 
 # Future possibilities
 
-- A stable, independently versioned RasmShader compiler distribution.
 - Generated V binding wrappers based on shader reflection metadata.
 - Shader hot reload in development builds.
 - Build caching and reproducible shader artifact bundles.
