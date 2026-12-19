@@ -1,6 +1,6 @@
 - Topic Name: pluggable_targets_and_backends
 - Start Date: 2026-12-19
-- RFC PR: [vlang/rfcs#00000](https://github.com/vlang/rfcs/pull/00000)
+- RFC PR: [vlang/rfcs#44](https://github.com/vlang/rfcs/pull/44)
 - V Issue: [vlang/v#35055](https://github.com/vlang/v/issues/35055)
 
 # Summary
