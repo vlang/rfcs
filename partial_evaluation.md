@@ -5,8 +5,12 @@
 - RFC ID: `RFC-0043` (derived from the RFC PR number; the editors may renumber)
 - Status: Draft
 - Author: @metif12
-- Involved modules: `cmd/v`, `cmd/tools/vspecialize`, `v.pref`, `v.transform`, `v.markused`,
-  `v.types`, `v.verify`, `doc`
+- Implementation: [vlang/v#34505](https://github.com/vlang/v/issues/34505) (tracking issue),
+  [vlang/v#34518](https://github.com/vlang/v/pull/34518) (partial evaluator, merged),
+  [vlang/v#35075](https://github.com/vlang/v/pull/35075) (`-partial-eval`, merged),
+  [vlang/v#34519](https://github.com/vlang/v/pull/34519) (`v agent_ir`, open)
+- Involved modules: `cmd/v`, `cmd/tools/vagent_ir`, `v.pref`, `v.driver`, `v.transform`,
+  `v.markused`, `v.types`, `v.verify`, `v.flat`, `v.astjson`, `doc`
 
 # Summary
 
@@ -28,6 +32,14 @@ Given a target function and a set of *constant arguments*, the tool:
 
 No new V syntax is introduced. The feature is additive, off by default, and does not change the
 meaning of any existing program.
+
+## Implementation status
+
+This RFC is being implemented in stages. As of this revision the tooling ships as
+`v agent_ir` (`ir`, `rewrite`, `verify`) and the compiler pass behind `-partial-eval`; the
+`v specialize` spelling in this document is the design target. The [implementation
+plan](#implementation-plan) records what has landed and what is still open, and the metadata
+above links the tracking issue and the implementation PRs.
 
 # Motivation
 
@@ -324,6 +336,9 @@ checking and after the existing reachability data is available, and before C gen
                v verify, differential tests)
 ```
 
+As implemented, folding lives in `v.transform.partial_eval` and the IR/agent tooling in
+`cmd/tools/vagent_ir`; the `v.specialize` box is the planned integrated driver.
+
 The pass never mutates the original AST in place for the normal build: it clones the target
 declarations into a residual `flat.FlatAst` (the driver already clones after transform in
 `clone_flat_ast_after_transform`), so the rest of the compilation is unaffected.
@@ -516,6 +531,12 @@ with stable key order (schema order, not map order), LF line endings, relative p
 timestamps, no absolute paths, and no machine-specific data. Schema version is part of the
 document; incompatible changes bump the version and keep the old schema file.
 
+> **As implemented.** The first shipped IR is `v.agent-ir/v1` from `v agent_ir ir`
+> ([vlang/v#34519](https://github.com/vlang/v/pull/34519)): `schema`, `tool`, `compiler`,
+> `source`, `target` (including parameter names and types), `constants`, `imports`, `nodes`,
+> `edges`, `reachable`, `external` and `check`. The table below is the design target for a
+> later version; the shipped document covers a subset of it.
+
 Top-level fields:
 
 | Field | Type | Meaning |
@@ -550,6 +571,13 @@ compilation.
 ## Verification
 
 The gate has three levels, selected by `--verify=check|test|proof` (default `test`).
+
+> **As implemented.** `v agent_ir verify` ([vlang/v#34519](https://github.com/vlang/v/pull/34519))
+> performs level 1 on the candidate (`v -check`) and level 2 as whole-program differential
+> testing: both programs are compiled and run on a deterministic corpus (argv, optional stdin,
+> boundary values derived from the IR parameter types, and seeded fuzz cases), comparing exit
+> status and output. The `v.verify` bridge (level 3), the effect log, the shrinking and the
+> certificate are not implemented yet.
 
 ### Level 1: `check` - the ordinary compiler
 
@@ -641,6 +669,13 @@ inputs re-computed at verification time.
 
 ## CLI specification
 
+> **As implemented.** The tool is `v agent_ir` with the subcommands `ir`, `rewrite` and
+> `verify` ([vlang/v#34519](https://github.com/vlang/v/pull/34519)). The `-partial-eval`
+> compiler flag is implemented in the driver
+> ([vlang/v#35075](https://github.com/vlang/v/pull/35075)) and runs the conservative flat-AST
+> pass without per-target or per-constant selection. The `v specialize` command and the options
+> below remain the design target for the integrated tool.
+
 `v specialize` is an external command in the `cmd/tools/` sense, registered in
 `cmd/v/v.v`'s `external_commands` list, exactly like `v verify`, `v vet`, `v where` or `v mcp`.
 
@@ -686,12 +721,12 @@ Exit codes:
 The compiler flag form exists for pipelines that already invoke the compiler:
 
 ```
-v -partial-eval -partial-eval-target=main.handle -partial-eval-arg=cfg \
-  -agent-ir -o out.json examples/partial_eval/http_server.v
+v -partial-eval -o out.c examples/partial_eval/http_server.v
 ```
 
-`-partial-eval` without a target is an error; the flag is deliberately not a build-wide
-"optimize everything" switch.
+`-partial-eval` currently runs the whole-program pass over the checked AST and is opt-in.
+Per-target and per-constant-argument flags (`-partial-eval-target`, `-partial-eval-arg`,
+`-agent-ir`) belong to the integrated `v specialize` work and are not implemented yet.
 
 ## Determinism and caching
 
@@ -759,13 +794,24 @@ The work is split into four independently reviewable stages, each behind the too
 
 1. **IR and analysis (no rewriting).** `v specialize --agent-ir` parses, checks, builds the
    call graph, and emits the IR. Also lands the JSON schema, determinism tests, and the CLI.
+   **Status:** implemented as `v agent_ir ir` in
+   [vlang/v#34519](https://github.com/vlang/v/pull/34519) (open).
 2. **Folding and residual pruning.** Constant propagation, branch/match pruning, bounded
    inlining, residual AST emission, and the before/after examples. `--apply` without
    verification is allowed only with `--verify=none`.
+   **Status:** a conservative flat-AST pass (constant propagation, infix folding,
+   short-circuiting, one-level interprocedural folding, statement-branch pruning) landed in
+   [vlang/v#34518](https://github.com/vlang/v/pull/34518) and is wired behind `-partial-eval`
+   in [vlang/v#35075](https://github.com/vlang/v/pull/35075) (both merged). Const-argument
+   driven specialization and residual AST emission are not implemented.
 3. **Dependency melting.** Residual reachability, import pruning, standalone output, and the
    `json2`-free example.
+   **Status:** not implemented.
 4. **Verification and agent loop.** Differential harness, `v.verify` integration, certificate,
    cache, and the `--agent-output` validation workflow.
+   **Status:** the MCP rewrite loop and the differential sandbox are in
+   [vlang/v#34519](https://github.com/vlang/v/pull/34519); the `v.verify` bridge, certificate
+   and cache are not implemented.
 
 Stages 1-2 are pure compiler/tool work. Stage 4 depends on the existing `v.verify`, which
 already ships in the repository.
