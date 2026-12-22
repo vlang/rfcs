@@ -1,7 +1,7 @@
 - Topic Name: `toolchain-and-package-signing`
 - Start Date: 2026-12-22
-- RFC PR: [vlang/rfcs#00000](https://github.com/vlang/rfcs/pull/00000)
-- V Issue: [vlang/v#00000](https://github.com/vlang/v/issues/00000)
+- RFC PR: [vlang/rfcs#47](https://github.com/vlang/rfcs/pull/47)
+- V Issue: [vlang/v#35631](https://github.com/vlang/v/issues/35631)
 
 # Summary
 
