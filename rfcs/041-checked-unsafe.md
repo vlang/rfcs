@@ -257,7 +257,9 @@ In a checked unsafe build, for V-managed memory:
 Not guaranteed in v1:
 
 - C-allocated memory and pointers returned by C libraries.
-- Data races (use `-race`; checked mode makes the consequences non-exploitable).
+- Data races (use `-race`). A racing copy can pair one object's length with
+  another object's data, so under a race the checks are best effort: they can
+  panic, but they cannot guarantee memory safety.
 - Integer laundering across objects (see section 4).
 - Stack memory beyond V's own bookkeeping.
 - Adversarial code that deliberately forges headers; this is a bug-finding mode,
