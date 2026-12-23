@@ -1,6 +1,6 @@
 - Topic Name: `async-combinators`
 - Start Date: 2026-12-23
-- RFC PR: [vlang/rfcs#TBD](https://github.com/vlang/rfcs/pull/TBD)
+- RFC PR: [vlang/rfcs#49](https://github.com/vlang/rfcs/pull/49)
 - V Issue: [vlang/v#35814](https://github.com/vlang/v/issues/35814)
 
 # Summary
