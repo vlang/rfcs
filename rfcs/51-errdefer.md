@@ -1,6 +1,6 @@
 - Topic Name: `errdefer`
 - Start Date: 2026-12-23
-- RFC PR: [vlang/rfcs#TBD](https://github.com/vlang/rfcs/pull/TBD)
+- RFC PR: [vlang/rfcs#51](https://github.com/vlang/rfcs/pull/51)
 - V Issue: [vlang/v#35851](https://github.com/vlang/v/issues/35851)
 
 # Summary
