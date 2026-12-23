@@ -1,6 +1,6 @@
 - Topic Name: `finite-model-checking`
 - Start Date: 2026-12-23
-- RFC PR: [vlang/rfcs#TBD](https://github.com/vlang/rfcs/pull/TBD)
+- RFC PR: [vlang/rfcs#50](https://github.com/vlang/rfcs/pull/50)
 - V Issue: [vlang/v#35817](https://github.com/vlang/v/issues/35817)
 
 # Summary
