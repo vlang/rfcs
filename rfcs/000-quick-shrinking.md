@@ -1,7 +1,7 @@
 - Topic Name: `quick-shrinking`
 - Start Date: 2026-12-23
 - RFC PR: [vlang/rfcs#TBD](https://github.com/vlang/rfcs/pull/TBD)
-- V Issue: [vlang/v#TBD](https://github.com/vlang/v/issues/TBD)
+- V Issue: [vlang/v#35805](https://github.com/vlang/v/issues/35805)
 
 # Summary
 
