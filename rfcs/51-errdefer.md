@@ -87,9 +87,10 @@ On a successful return, only the `defer`s run: `defer 2, defer 1`.
 The initial prototype targets the default C backend, matching V's `defer`
 syntax (`errdefer { ... }` and `defer(fn)`-style modes are separate questions).
 FastC rejects `errdefer` with an explicit "use the C backend" diagnostic until
-it can check error exits. Comptime evaluation (`v.eval`), ownership/autofree
-analysis and `v verify` do not model conditional cleanup yet; those are part of
-the acceptance work rather than changes to the language semantics.
+it can check error exits. Comptime evaluation (`v.eval`) runs errdefers on
+failing `!T`/`?T` returns and skips them on success; ownership/autofree analysis
+and `v verify` do not model conditional cleanup yet. Those are part of the
+acceptance work rather than changes to the language semantics.
 
 # Drawbacks
 
