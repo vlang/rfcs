@@ -57,16 +57,16 @@ that outlive their scope:
 ```v
 import arena
 
-fn bad() &int {
-	mut a := arena.new()
+fn bad() &u8 {
+	mut a := arena.new(arena.Config{})
 	defer { a.free() }
-	p := a.alloc[int]()
+	p := unsafe { a.allocator().calloc(4) }
 	return p // strict-arena: `p` escapes its arena scope
 }
 ```
 
-Scalars copied out (`n := *p`) and explicit heap copies (`clone()`,
-`to_string()`) remain valid. The flag is off by default; ordinary builds are
+Scalars copied out and explicit heap copies (`clone()`, `to_string()`)
+remain valid. The flag is off by default; ordinary builds are
 unchanged.
 
 ## `v cert`
