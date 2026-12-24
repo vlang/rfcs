@@ -1,6 +1,6 @@
 - Topic Name: Deterministic concurrency testing (virtual clock + replayable scheduler)
 - Start Date: 2026-12-24
-- RFC PR: [vlang/rfcs#TBD](https://github.com/vlang/rfcs/pull/TBD)
+- RFC PR: [vlang/rfcs#52](https://github.com/vlang/rfcs/pull/52)
 - V Issue: [vlang/v#35932](https://github.com/vlang/v/issues/35932)
 
 # Summary
