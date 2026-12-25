@@ -211,6 +211,17 @@ Additional dedupe checks after the first wave closed two more items:
 - B2: rooted filesystem handles are being landed by the Odin port
   ([vlang/v#36201](https://github.com/vlang/v/pull/36201)) and the sibling
   `v-go-a2-osroot` worktree; keep one shared API.
+- B1: V's C backend already emits tight `idx < len` loops with direct data
+  pointer access (and `array_get` under `-checked-unsafe`), so Kujo's VM
+  guarded-index reductions have no direct C codegen counterpart.
+
+Kujo `main` advanced to `59ece306` (2026-12-25 15:18Z) with serious-scripting
+hardening. Commit `366b72a` isolates synthetic HTTP capture from strict
+replay and bounds transferred inputs; that tightens A2 with a cassette size
+ceiling and strict-mode store rejection, folded into [vlang/v#36220][pr36220].
+Other new commits (`0344f5a`, `47d68cf`, `ff4a078`) concern host process
+envelopes and on-demand record batches in Kujo's scripting runtime, outside
+V's core language scope.
 
 # Reference
 
