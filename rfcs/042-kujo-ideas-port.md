@@ -214,6 +214,12 @@ Additional dedupe checks after the first wave closed two more items:
 - B1: V's C backend already emits tight `idx < len` loops with direct data
   pointer access (and `array_get` under `-checked-unsafe`), so Kujo's VM
   guarded-index reductions have no direct C codegen counterpart.
+- B4: `vls/diag_cache.v` already implements a versioned, bounded,
+  content-hashed persistent diagnostics cache shared between `v check` and
+  the language server, covering this item.
+- A4 (static-table half): `vlib/unicode/tables.v` already ships compact
+  generated `fold_map`, `fold_full_map`, and case-range arrays; combined with
+  on-demand `vlib/time/zoneinfo.c.v`, A4 needs no new table work.
 
 Kujo `main` advanced to `59ece306` (2026-12-25 15:18Z) with serious-scripting
 hardening. Commit `366b72a` isolates synthetic HTTP capture from strict
