@@ -31,11 +31,11 @@ explicitly deferred.
 
 | C3 idea | V counterpart | Status |
 | --- | --- | --- |
-| `$embed_dir` (#3634) | `feat/embed-dir-fs` / `v-embed-dir-fs` | Implemented on branch |
+| `$embed_dir` (#3634) | `vlib/v/parser/embed_dir.v`, `embed_file`, `io.fs` | Implemented |
 | `attrmacro` default param values (#3289) | RFC 013 typed attribute defaults | Implemented |
 | `-M <file>` dependency map (#1926) | `-MD/-MF/-MJ/-M`, `x.imp` (`fix/imp-depfile`) | Partial |
 | `@param` in/out/inout/own/drop/init | `-ownership`, `@[noescape]`, `@[must_use]` | Partial |
-| `@require`/`@ensure`/`@return?` | `@[noalloc]`, `@[min]`/`@[max]`, RFC 002 | Not implemented |
+| `@require`/`@ensure` | `requires`/`ensures` keyword clauses (`parser/contracts.v`), `v verify` | Implemented; pinpoint messages + `@return?` missing |
 | static analysis (0.8.7/0.8.8) | `-ownership`, `-autofree`, `v verify`, `-strict-arena` | Partial |
 | `float16`/`bfloat` C backend (0.8.7) | `f16`/`f16b` WIP on `feat/rust-ideas-port` | WIP |
 | stdlib `hkdf`, UUID v7, dirs, `csv` | `crypto/hkdf`, `uuid`, `os.*_dir()`, `csv` | Implemented |
@@ -45,17 +45,20 @@ explicitly deferred.
 Where the table is abbreviated:
 
 - C3 issue numbers refer to `https://github.com/c3lang/c3c/issues/<n>`.
-- `$embed_dir` work lives on `feat/embed-dir-fs` / `v-embed-dir-fs` and adds
-  `embed_file`, `io.fs` embedded trees, in commit `311e9486c1`.
+- `$embed_dir` is implemented on master in `vlib/v/parser/embed_dir.v` with
+  pattern matching and compression options, alongside `embed_file` and
+  `io.fs` embedded trees (`feat/embed-dir-fs`, commit `311e9486c1`).
 - `attrmacro` default parameter values map to typed custom attribute schema
   defaults in RFC 013 and `vlib/v/types/checker.v`.
 - `-M <file>` maps to V's internal `-MD/-MF/-MJ/-M` C-object depfiles plus
-  `x.imp` depfile parsing on `fix/imp-depfile`.
+  `-dump-files` and `x.imp` depfile parsing on `fix/imp-depfile`.
 - `@param [in]/[out]/[inout]/[own]/[drop]/[init]` maps to `-ownership`,
   `@[noescape]`, `@[returns_owned]`, `@[returns_borrowed]`, `@[must_use]`.
-- `@require`/`@ensure`/`@return?` contracts relate to `@[noalloc]`,
-  `@[nosuspend]`, `@[min]`/`@[max]`, `@[nonnull]`, RFC 002 (`@[nosuspend]`
-  only), and `v verify`; full pre/post contracts are not implemented.
+- `@require`/`@ensure` already exist as V's `requires`/`ensures` keyword
+  clauses in `vlib/v/parser/contracts.v`, lowered to runtime assertions and
+  preserved by `v verify` (`pref.preserve_fn_contracts`). What is still
+  missing is C3's pinpoint parameter clauses with custom messages and
+  `@return?` fault documentation.
 - Static analysis relates to `-ownership`, `-autofree`, `v verify`,
   `-strict-arena`, `feat/null-pointer-safety` and `fix/null-pointer-safety`.
 - The stdlib row covers `vlib/crypto/hkdf`, `vlib/uuid` (`new_v7`),
@@ -101,31 +104,30 @@ fn sum(items []&int) int {
 Starting opt-in avoids false positives across existing `vlib` code, while the
 kill switch gives CI and release scripts the same escape hatch C3 provides.
 
-### A2. Pinpoint pre/post contracts
+### A2. Pinpoint contract messages and fault documentation
 
-C3 added `@require [a] a > 0 : "a must be greater than zero"` in 0.8.4
-(issue #1804), runtime-checked `@ensure return ...` for functions and macros
-in 0.8.8 (issue #2132), and `@return?` fault documentation documented at
-<c3-lang.org/language-common/contracts/>.
+V already has `requires`/`ensures`/`decreases`/`modifies` function contract
+clauses (`vlib/v/parser/contracts.v`, `vlib/v/parser/frames.v`), lowered to
+runtime assertions and preserved for `v verify` via
+`pref.preserve_fn_contracts`. C3 adds two details V does not have: pinpoint
+parameter clauses with a custom diagnostic
+(`@require [a] a > 0 : "a must be greater than zero"`, issue #1804, 0.8.4),
+runtime-checked macro postconditions (#2132, 0.8.8), and `@return?` fault
+documentation (<c3-lang.org/language-common/contracts/>).
 
-V gets `@[requires]`, `@[ensures]` and `@[returns]` attributes in the RFC 002
-opt-in contract style, using V expressions and messages rather than C3's
-bracket syntax:
+Extend V's existing clause syntax rather than adding a parallel attribute
+family:
 
 ```v ignore
-@[requires(a > 0, "a must be greater than zero")]
-@[ensures(return > 0, "result must be positive")]
-fn scale(a int) int {
+fn scale(a int) int requires a > 0 : 'a must be greater than zero' {
 	return a * 2
 }
 ```
 
-In safe mode the conditions are checked at entry/exit with the supplied
-diagnostic; constant arguments are folded at compile time so obvious
-violations fail during compilation. `@[returns]` documents possible error or
-fault results alongside V's `?T`/`!T` and `@[must_use]`. Builtins such as
-`@[min]`/`@[max]` and `@[nonnull]` remain the shorthand form of the same
-contract family.
+The optional message is carried by the lowered assertion, so both runtime
+checks and `v verify` diagnostics name the offending clause. A doc-only
+`@[returns]` attribute can document the possible `!T`/`?T` results alongside
+`@[must_use]`.
 
 ### A3. `$featdef` feature declarations
 
@@ -153,13 +155,14 @@ feature names, and evaluates derived features at compile time.
 ### A4. Target-query builtins and generic instance cap
 
 C3 issue #830 (0.8.8) added `$$POINTER_SIZE` and `$$VECTOR_SIZE` target
-queries. V should expose equivalent `$comptime` target queries (for example
-`$$POINTER_SIZE` and `$$VECTOR_SIZE`, or V-named builtins backed by the target
-configuration):
+queries. V3 already parses `@`-prefixed compile-time pseudo variables
+(`@OS`, `@BACKEND`, `@FILE`, `@VHASH`) in `parser.pseudo_variable_expr`, so
+the idiomatic port is `@POINTER_SIZE` and `@VECTOR_SIZE` backed by
+`pref.Target.pointer_bits`:
 
 ```v ignore
 fn main() {
-	$if $$POINTER_SIZE == 8 ? {
+	$if @POINTER_SIZE == 64 ? {
 		println('64-bit target')
 	}
 }
@@ -241,20 +244,19 @@ Issue links: `https://github.com/c3lang/c3c/issues/3414`,
   `-ownership` / `fix/null-pointer-safety` analyses, tracks simple integer
   ranges and loop/slice/subscript bounds, and emits warnings without
   affecting autofree or generated code. `-static-analysis=no` disables it.
-- A2 is parsed as function attributes, validated by the checker against the
-  function's parameter and result names, and lowered to runtime condition
-  checks in safe mode. Constant conditions can be evaluated during
-  compilation. `@[returns]` is documentation only unless paired with
-  `@[must_use]` or a contract mode.
+- A2 extends `parse_fn_contracts` and `lower_frame_checks` so a `requires` or
+  `ensures` clause may carry `: 'message'` carried into the lowered assert.
+  `@[returns]` is documentation only unless paired with `@[must_use]` or a
+  contract mode.
 - A3 adds a feature declaration table to the compiler session. `$featdef`
   entries declare and optionally derive features at compile time; `-d`
   flags and `$if <feature> ?` names are checked against that table, with a
   diagnostic for undeclared names. A transition mode should warn before
   becoming an error for existing projects.
-- A4 reads target pointer/vector widths from the target configuration and
-  exposes them as comptime builtins. A counter in generic monomorphization
-  enforces `-max-generic-instances` (default 4096) and aborts with the
-  offending instantiation chain.
+- A4 reads target pointer/vector widths from `pref.Target` and exposes them
+  as `@`-prefixed comptime pseudo variables. A counter in
+  `transform/monomorphize.v` enforces `-max-generic-instances` (default
+  4096) and aborts with the offending instantiation chain.
 - A5 serializes the already-built import/module graph into make-style rules
   (with configurable output path and target name), written in a form both
   make and ninja can consume, alongside existing `x.imp` depfile parsing.
@@ -278,9 +280,9 @@ Issue links: `https://github.com/c3lang/c3c/issues/3414`,
 
 # Rationale and alternatives
 
-- Port ideas as V-native attributes and flags (`@[requires]`,
-  `-static-analysis`) rather than copying C3 syntax: V already uses `@[...]`
-  and single-dash flags.
+- Port ideas as V-native clauses, attributes and flags (`requires ... : 'msg'`,
+  `-static-analysis`) rather than copying C3 syntax: V already uses keyword
+  contracts, `@[...]` and single-dash flags.
 - Keep static analysis opt-in rather than always on: matches C3's own
   `--static-analysis=no` escape hatch and avoids destabilizing existing
   `vlib` builds.
@@ -309,12 +311,12 @@ Issue links: `https://github.com/c3lang/c3c/issues/3414`,
 
 - Should `-static-analysis` eventually be enabled by default, and which
   diagnostics should be errors rather than warnings?
-- What exact syntax should `@[requires]`/`@[ensures]` take for messages and
-  macro bodies, and which modes enable their runtime checks?
+- What exact syntax should `requires`/`ensures` take for messages and macro
+  bodies, and which modes enable their runtime checks?
 - How should existing `-d` flags migrate to `$featdef` without breaking
   downstream build scripts?
-- Should target queries use C3-style `$$POINTER_SIZE` names or V-style
-  builtins?
+- Should `@POINTER_SIZE` report bits (matching `pref.Target.pointer_bits`) or
+  bytes (matching C3's `$$POINTER_SIZE`)?
 - Which freestanding targets should `@[interrupt]` support first, and how
   should ISR-safe calls be annotated?
 
@@ -324,7 +326,7 @@ Issue links: `https://github.com/c3lang/c3c/issues/3414`,
   positive and negative compiler or library tests.
 - `-static-analysis` is opt-in, `-static-analysis=no` disables it, and its
   default run produces no new failures on `vlib`.
-- `@[requires]`/`@[ensures]` work under the opt-in contract mode, evaluate
+- `requires`/`ensures` accept an optional `: 'message'` clause, evaluate
   constant conditions at compile time, and report the supplied message on
   runtime failures.
 - `$featdef` supports declared and derived features and warns on undeclared
