@@ -47,7 +47,7 @@ toolchain or library changes with no matching V gap.
 | D idea | V counterpart | Status |
 | --- | --- | --- |
 | `1NNN-RAC2` `__sumtype` / `.match`, DIP1048 | Sum types, exhaustive `match` | Implemented (B5) |
-| DMD 2.114 `@__ctfe` | `$comptime` / `@[comptime]` | Implemented (A5) |
+| DMD 2.114 `@__ctfe` | `$comptime` / `@[comptime]` | Implemented |
 | DIP1053 tuple unpacking | `a, b := f()` multi-assign | Implemented |
 | DIP1030 named arguments | `@[params]` trailing struct | Partial (B4) |
 | DIP1038 `@mustuse` | `@[must_use]` on fns/methods | Partial (A1) |
@@ -120,33 +120,37 @@ struct Header {
 Based on DMD 2.113's `-preview=fastdfa` (variable-centric nullability and
 truthiness analysis that gives up on complex variables to avoid false
 positives, plus uninitialized-read reports) and DMD 2.114's cell-based fast
-DFA escape analysis. Add an opt-in V flag for a cheap lint that reports
-obvious null dereferences and possibly uninitialized reads:
+DFA escape analysis. Add an opt-in `-fastdfa` flag for a cheap lint that
+reports definite uninitialized local reads, definite `none` optional
+unwraps, and definite null pointer dereferences:
 
 ```v ignore
-fn f(p &User, ready bool) {
+fn f(p &User, maybe ?User) {
 	if isnil(p) {
-		println(p.name) // opt-in warning: null dereference
+		println(*p) // opt-in warning: definite null dereference
 	}
-	var int
-	if ready {
-		var = 7
+	if maybe == none {
+		println(maybe?) // opt-in warning: definite none dereference
 	}
-	println(var) // opt-in warning: possibly uninitialized
 }
 ```
 
-The analysis deliberately gives up on complex variables instead of emitting
-false positives. It complements `v verify` and `-ownership`, with a
-`-check=nullderef=safeonly`-style strictness knob for opt-in check levels.
+The analysis deliberately gives up on loops, `match`, closures, address-taken
+locals, and non-straight-line statements instead of emitting false positives.
+It complements `v verify` and `-ownership`; warnings escalate to errors with
+`-W`. Because V3 surface syntax requires local initializers, the
+uninitialized-read case is mainly reachable through compiler-internal ASTs,
+while definite `none`/null derefs are directly reachable from V source.
 
 ### A4. Coverage counters for inlined calls and compiler timing sub-phases
 
 Based on DMD 2.113's `-cov` counters for inlined functions, inlining in a
 separate pass, and `-ftime-trace` template instance detail, plus DMD 2.114's
-inliner and template sub-phase spans. V's `-cov` should place counters at
-inlined call sites, and `-show-timings` / `-v` should expose inliner and
-template sub-phase spans:
+inliner and template sub-phase spans. V's C backend already emits coverage
+counters inside function bodies and C-toolchain inlining preserves those
+side effects, so `-cov` already counts inlined `@[inline]` functions. The
+remaining gap is compiler timing visibility: `-show-timings` / `-v` should
+expose inliner and template sub-phase spans:
 
 ```v ignore
 @[inline]
@@ -155,27 +159,7 @@ fn inc(x int) int {
 }
 ```
 
-### A5. `@[comptime_only]` enforcement
-
-Based on DMD 2.114's `@__ctfe` attribute: compile-time-only functions for
-which runtime calls and address-of are errors and no object code is emitted.
-Add `@[comptime_only]` as a stricter companion to `@[comptime]` /
-`$comptime`:
-
-```v ignore
-@[comptime_only]
-fn pow2(n int) int {
-	return 1 << n
-}
-
-fn main() {
-	x := pow2(4) // ok in a comptime context
-	fp := pow2 // error: address of @[comptime_only] function
-	y := pow2(3) // error: runtime call to @[comptime_only] function
-}
-```
-
-### A6. Expose `ownership_type_requires_destruction` as a comptime trait
+### A5. Expose `ownership_type_requires_destruction` as a comptime trait
 
 Based on DMD 2.113's `__traits(needsDestruction, T)`. V's ownership checker
 already computes whether a type needs destruction; expose that answer as a
@@ -246,16 +230,16 @@ captured by one arm cannot outlive the matched value.
 - A3 runs a separate opt-in, intraprocedural pass over a simplified CFG.
   State is tracked per variable; on complex control flow, aliasing, or
   unsupported expressions the pass stops analyzing that variable instead
-  of reporting a diagnostic. Escape analysis follows DMD 2.114's
-  cell-based approach, allowing values reached through indirection and
-  treating the first 29 parameters as potential outputs.
-- A4 instruments the inlining pass so counters are emitted at inlined call
-  sites for `-cov`, and adds timed spans for the inliner and template
-  instantiation phases to the existing timing output.
-- A5 marks `@[comptime_only]` functions in the symbol table, suppresses
-  object code emission, and rejects runtime calls and function-value
-  references in the checker.
-- A6 exposes the existing `ownership_type_requires_destruction` helper
+  of reporting a diagnostic. A future extension can follow DMD 2.114's
+  cell-based escape analysis, allowing values reached through indirection
+  and treating the first 29 parameters as potential outputs.
+- A4 adds timed spans for the inliner and template instantiation phases to
+  the existing timing output. V's C backend already emits coverage counters
+  inside function bodies, and C-toolchain inlining preserves those side
+  effects, so `-cov` already counts inlined `@[inline]` functions; the port
+  documents and regression-tests that behavior rather than adding synthetic
+  counters.
+- A5 exposes the existing `ownership_type_requires_destruction` helper
   through the comptime evaluation path used by `$if`.
 - Tier B items require dedicated RFCs before implementation; B5 builds on
   `-ownership` borrow tracking at `match` arm boundaries.
@@ -322,8 +306,6 @@ captured by one arm cannot outlive the matched value.
   target for each platform?
 - Should A3's fast DFA lint be enabled by `-ownership`, `-strict-arena`,
   or a standalone flag?
-- Should `@[comptime_only]` also apply to methods, closures, and generic
-  functions from v1?
 - How should DIP1052-style editions interact with existing `-d` flags and
   unmodified `vlib` sources?
 
