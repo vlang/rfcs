@@ -185,6 +185,33 @@ contract tests. Keep human-readable text on `stderr` for non-JSON failures.
   Kujo's capability model and hosted provider contracts. V keeps AI providers
   in packages; only the redaction and replay contracts (A2) are ported.
 
+# Implementation status
+
+The following V PRs implement the first wave of this map (all opened on
+2026-12-25 against `vlang/v` `master`):
+
+- A1. Pool admission budgets and stage timings: [vlang/v#36223][pr36223]
+- A2. `x.secret` and `x.httpreplay`: [vlang/v#36220][pr36220]
+- A3. In-place lexical map-key sorting in `json2`: [vlang/v#36225][pr36225]
+- B5 (literal subset). Pure-literal regex byte search: [vlang/v#36221][pr36221]
+
+[pr36223]: https://github.com/vlang/v/pull/36223
+[pr36220]: https://github.com/vlang/v/pull/36220
+[pr36225]: https://github.com/vlang/v/pull/36225
+[pr36221]: https://github.com/vlang/v/pull/36221
+
+Additional dedupe checks after the first wave closed two more items:
+
+- A5: `v unsafe-report` ([vlang/v#34821](https://github.com/vlang/v/pull/34821))
+  and unnecessary-unsafe vetting
+  ([vlang/v#34909](https://github.com/vlang/v/pull/34909)) already cover the
+  site inventory and audit side of Kujo's zero-unsafe rule.
+- A4 (timezone half): `vlib/time/zoneinfo.c.v` already loads and caches IANA
+  time zone data on demand, so only the compact static-table half remains.
+- B2: rooted filesystem handles are being landed by the Odin port
+  ([vlang/v#36201](https://github.com/vlang/v/pull/36201)) and the sibling
+  `v-go-a2-osroot` worktree; keep one shared API.
+
 # Reference
 
 - [Kujo repository @ 61784cb](https://github.com/kujolang/kujo/tree/61784cb)
