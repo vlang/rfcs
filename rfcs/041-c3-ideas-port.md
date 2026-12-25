@@ -301,8 +301,9 @@ Issue links: `https://github.com/c3lang/c3c/issues/3414`,
 - C3 roadmap: https://c3-lang.org/getting-started/roadmap/
 - C3 issues: `https://github.com/c3lang/c3c/issues/<n>` for #253, #830,
   #1804, #1926, #2132, #3289, #3634 and the Tier B numbers above.
-- V prior art: `rfcs/040-rust-ideas-port.md`, `rfcs/002-contracts.md`,
-  `rfcs/013-custom-attributes.md`, `doc/ownership.md`, `doc/nosuspend.md`.
+- V prior art: `rfcs/040-rust-ideas-port.md`,
+  `rfcs/002-function-contracts.md`, `rfcs/013-typed-custom-attributes.md`,
+  `doc/ownership.md`, `doc/nosuspend.md`.
 
 # Unresolved questions
 
