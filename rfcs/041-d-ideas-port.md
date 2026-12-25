@@ -47,7 +47,7 @@ toolchain or library changes with no matching V gap.
 | D idea | V counterpart | Status |
 | --- | --- | --- |
 | `1NNN-RAC2` `__sumtype` / `.match`, DIP1048 | Sum types, exhaustive `match` | Implemented (B5) |
-| DMD 2.114 `@__ctfe` | `$comptime` / `@[comptime]` | Implemented |
+| DMD 2.114 `@__ctfe` | `$comptime` / `@[comptime]` | Partial |
 | DIP1053 tuple unpacking | `a, b := f()` multi-assign | Implemented |
 | DIP1030 named arguments | `@[params]` trailing struct | Partial (B4) |
 | DIP1038 `@mustuse` | `@[must_use]` on fns/methods | Partial (A1) |
@@ -63,7 +63,11 @@ struct/union types as an error; `bitfield` and `[flag]` enum bitfields are
 partial counterparts to DIP1051, and
 `doc/c_and_v_type_interoperability.md:201` states that C struct bitfields
 have no V type; `-checked-unsafe` and `-strict-arena` complete the coverage
-of D's ownership and escape analysis.
+of D's ownership and escape analysis. `@[comptime]` enables compile-time
+evaluation and prunes unused runtime code, but intentionally still allows
+runtime calls (`vlib/v/skills/v-lang/meta_reference_test.v:115`), so D's
+`@__ctfe` runtime-call rejection is only partial and a separate
+`@[comptime_only]` attribute is not proposed.
 
 # Guide-level explanation
 
@@ -159,20 +163,6 @@ fn inc(x int) int {
 }
 ```
 
-### A5. Expose `ownership_type_requires_destruction` as a comptime trait
-
-Based on DMD 2.113's `__traits(needsDestruction, T)`. V's ownership checker
-already computes whether a type needs destruction; expose that answer as a
-comptime trait so generic code can query it:
-
-```v ignore
-fn emit_cleanup[T]() {
-	$if ownership_type_requires_destruction(T) {
-		// emit T's destructor / drop hook
-	}
-}
-```
-
 ## Tier B: larger ports
 
 ### B1. DIP1052 editions
@@ -211,6 +201,17 @@ sum types and exhaustive `match` already cover. The one genuinely new piece
 is by-reference match-arm borrow checking: ensuring a borrowed reference
 captured by one arm cannot outlive the matched value.
 
+### B6. Comptime `needs_destruction` trait
+
+Based on DMD 2.113's `__traits(needsDestruction, T)`. V's destruction
+predicate is split across `vlib/v/types/checker_ownership_d_ownership.v`
+(real check, only in `-d ownership` builds),
+`vlib/v/types/checker_ownership_notd_ownership.v` (stub returning `false`),
+and `vlib/v/gen/c/stmt.v` (codegen-side predicate). Surfacing a truthful
+comptime trait requires unifying these paths and adding parser/checker/eval
+plumbing; deferred until the ownership and standard V3 paths share one
+predicate.
+
 # Reference-level explanation
 
 - A1 extends `@[must_use]` validation from function/method declarations to
@@ -239,8 +240,6 @@ captured by one arm cannot outlive the matched value.
   effects, so `-cov` already counts inlined `@[inline]` functions; the port
   documents and regression-tests that behavior rather than adding synthetic
   counters.
-- A5 exposes the existing `ownership_type_requires_destruction` helper
-  through the comptime evaluation path used by `$if`.
 - Tier B items require dedicated RFCs before implementation; B5 builds on
   `-ownership` borrow tracking at `match` arm boundaries.
 
@@ -260,6 +259,10 @@ captured by one arm cannot outlive the matched value.
 
 - Copy D syntax verbatim (`@mustuse`, `int a : 4 = 2`, `@__ctfe`):
   rejected; V uses `@[...]` attributes and its own field declaration order.
+- Adding `@[comptime_only]` to reject runtime calls of `@[comptime]`
+  functions: rejected; V's `@[comptime]` intentionally permits runtime
+  calls (asserted by `vlib/v/skills/v-lang/meta_reference_test.v:115`), and
+  pruning already omits object code when used only at compile time.
 - Full data-flow or borrow analysis instead of A3's conservative lint:
   rejected for v1 because `v verify` and `-ownership` already cover the
   sound end of the spectrum, while A3 targets obvious mistakes at low cost
