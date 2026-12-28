@@ -454,6 +454,90 @@ plan with exact diffs follows.
 - **Dynamic backends and the interpreter**: same forwarding;
   no thread-local lookup on the hot path.
 
+# Amendment: v1 lifetime, spawn and ownership rules
+
+This section resolves the blocking questions raised when the first
+implementation attempt (vlang/v#35473) was closed, before reserving
+syntax. It supersedes the corresponding unresolved questions in the
+sections above.
+
+## Ownership-safe `Context` value
+
+`Context` and its fields are **non-owning POD values**: no `string`,
+`array`, `map`, `interface`, `sum type`, or method named `free`/`drop`.
+An allocator slot is a plain handle (`u64` or `voidptr`) plus module-level
+dispatch functions; a logger slot is a plain function pointer. The
+ownership and autofree passes therefore never synthesize destructor
+calls for context values, which fixes the generated
+`ContextAllocator__free` failure. Thread-local storage for the ambient
+context is process-lifetime and is not a V heap object subject to
+destruction.
+
+## Retained allocator and arena lifetime
+
+The RFC's ownership rule and acceptance example are kept, with an
+explicit lifetime rule for scoped arenas:
+
+- Each array's backing buffer records its owning allocator in its
+  allocation header when the buffer is first created (or uses the
+  process-lifetime system allocator by default). `ensure_cap` and
+  `free` use that retained owner, never `context.allocator`; copying
+  an array header preserves the owner. This makes growth of an
+  existing collection use allocator A even after leaving `with A`,
+  satisfying acceptance step 5.
+- A scoped arena allocator retained by a live allocation **pins** the
+  arena: leaving the `with` block pops the arena from the thread's
+  selection stack but does not release its chunks. `v_arena_realloc_in`
+  grows a buffer inside its owning arena rather than copying it out to
+  the current selection. Arena ownership is reference-counted through
+  the control block, so `Arena.free()` detaches the user's handle
+  while chunks stay alive until the last retained owner drops;
+  `Arena.reset()` is rejected while pinned.
+- Raw `v_realloc` / `realloc_data` calls without an owner keep their
+  existing copy-out behavior (required by
+  `test_realloc_copies_arena_memory_out_after_pop`). Map and string
+  growth follow the same retained-owner rule where supported; GC /
+  autofree / `-gc none` retain their existing collection semantics,
+  with the context selecting the backing allocator only for new
+  storage.
+
+This resolves the conflict between the acceptance example and V's
+current arena realloc behavior by restricting retention to
+arena-backed collections with pinned owners rather than changing
+untyped `realloc` globally.
+
+## `spawn`, coroutines, FFI and `@[contextless]`
+
+- **Spawn copies the context value at spawn time.** The allocator slot
+  is thread-affine: passing an active scoped-arena handle to a spawned
+  thread does not authorize use. It is a compile error to `spawn`
+  inside a `with` that selects a scoped arena unless the spawned call
+  supplies an explicit child-owned or process-lifetime allocator. The
+  parent must keep any arena alive until its workers terminate.
+  Cancellation propagation remains out of scope for v1.
+- **Coroutines (`go`) share the OS thread** and therefore share
+  `__v_context` and the arena selection stack; `with` must not
+  straddle a yield, enforced by the existing coroutine spawn gate.
+- **`@[export]` functions are contextless by default**: C ABI is
+  unchanged, entry resets the ambient context to default and restores
+  it on exit. An exported function that needs a context declares an
+  explicit positional `ctx` or `allocator` parameter. Foreign
+  callbacks never inherit an ambient selection.
+- **`@[contextless]` is a body-level boundary**, not a calling
+  convention or type qualifier: function values keep a single ABI and
+  invocation-context semantics. It is allowed on concrete methods and
+  generic functions, disallowed on types and operators, and mutually
+  exclusive with `@[allocator]` and veb's implicit `ctx`.
+
+## Reconciliation with `@[allocator]`
+
+V 0.6 added declared allocator contexts (`@[allocator]`,
+`-explicit-alloc`). `context.allocator` becomes the single slot that
+`@[allocator]` reads and publishes; forwarding to annotated callees
+uses the ambient context instead of AST rewriting. `-explicit-alloc`
+build restrictions (C backend, `-gc none` / Boehm) and the rule that
+`spawn` requires an explicit allocator remain in force.
+
 # Drawbacks
 
 - `with` is a new reserved word; V's reserved-word budget is
