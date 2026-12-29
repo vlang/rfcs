@@ -29,7 +29,7 @@ f.close()!
 ```
 
 `errdefer` puts that cleanup in one place and runs it exactly on the error
-paths, including `?` propagation and `or` blocks.
+paths, including `!` propagation and `or` blocks.
 
 # Guide-level explanation
 
@@ -62,20 +62,25 @@ On a successful return, only the `defer`s run: `defer 2, defer 1`.
 
 # Reference-level explanation
 
-- **Grammar**: `errdefer` takes a block (`errdefer { ... }`) or one statement
-  (`errdefer cleanup()`), exactly like `defer`.
+- **Grammar**: `errdefer` takes a block (`errdefer { ... }`), like `defer`.
 - **Scope**: block-scoped like `defer`. An error exit from a block runs that
   block's pending errdefers; as the error propagates, each enclosing scope runs
   its own.
-- **Trigger**: every scope exit with an error: `return err` from a `!T`
-  function, `?` propagation, `or { return err }`, and the implicit return of a
-  failed result.
+- **Trigger**: every scope exit with a Result error: `return err` from a `!T`
+  function, `!` propagation, `or { return err }`, and the implicit return of a
+  failed result. Options do not participate: `?` propagation of `none` and an
+  explicit `return none` from a `?T` function are absence, not error, and do
+  not run errdefers. (The earlier draft listed `?` propagation as a trigger;
+  that was corrected after review — `?` on a Result is deprecated in favor of
+  `!`, so `?` only ever propagates `none`.)
 - **Order**: one stack for both kinds, strictly reverse registration. On an
   error exit both kinds run; on success only `defer`s run.
-- **Non-triggers**: a successful return, `panic`, `exit`, and `break`/`continue`
-  (which are not error exits).
+- **Non-triggers**: a successful return, `panic`, `exit`, `break`/`continue`,
+  and any `?T` exit (`?` propagation or `return none`), none of which are
+  error exits.
 - **Restrictions**: the same as `defer` for what the body may do (no returning
-  from the enclosing function, no `?` that would leave the cleanup).
+  from the enclosing function, no `!`/`?` propagation that would leave the
+  cleanup).
 - **Codegen**: an error-exit flag per scope, or emitting the cleanup only on
   the error edges. The observable semantics are the same; the flag approach
   avoids duplicating cleanup code.
@@ -87,17 +92,20 @@ On a successful return, only the `defer`s run: `defer 2, defer 1`.
 The initial prototype targets the default C backend, matching V's `defer`
 syntax (`errdefer { ... }` and `defer(fn)`-style modes are separate questions).
 FastC rejects `errdefer` with an explicit "use the C backend" diagnostic until
-it can check error exits. Comptime evaluation (`v.eval`) runs errdefers on
-failing `!T`/`?T` returns and skips them on success; ownership/autofree analysis
-and `v verify` do not model conditional cleanup yet. Those are part of the
-acceptance work rather than changes to the language semantics.
+it can check error exits. Comptime evaluation (`v.eval`) runs errdefers on `!T` error returns and skips
+them on success and on `?T` `none` exits; ownership/autofree analysis and
+`v verify` do not model conditional cleanup yet. Those are part of the
+acceptance work rather than changes to the language semantics. The current
+prototype conflates the two optional kinds through the shared
+`cur_fn_ret_is_optional` flag, so gating errdefers on Result error exits only
+is required acceptance work, not an optional refinement.
 
 # Drawbacks
 
 - New syntax in a language that values a small surface.
 - The interleaving rule with `defer` must be exactly specified or it becomes a
   source of surprises.
-- Error exits pass through several compiler layers (`?`, `or`, generated
+- Error exits pass through several compiler layers (`!`, `or`, generated
   returns), so the implementation has more edges than `defer`.
 - A cleanup body that itself fails needs an answer (mirror `defer`'s rules).
 
@@ -129,6 +137,8 @@ features, which is strong evidence that the concept carries its weight.
 5. How does it interact with `-ownership` / autofree cleanup?
 6. Name: `errdefer` vs `defer error` vs `catchdefer`?
 7. Is a success-only counterpart ever wanted?
+8. (Resolved by this revision) Does `none` trigger? No: `?` propagation and
+   explicit `return none` do not run errdefers; only Result error exits do.
 
 # Future possibilities
 
