@@ -1,783 +1,651 @@
 - Topic Name: implicit-contexts
 - Start Date: 2026-10-26
 - RFC PR: [vlang/rfcs#36](https://github.com/vlang/rfcs/pull/36)
-- V Issue: N/A (to be created by maintainers on acceptance)
+- V Issue: [vlang/v#32067](https://github.com/vlang/v/issues/32067)
+- Revised: 2027-01-02, [vlang/rfcs#59](https://github.com/vlang/rfcs/pull/59):
+  settles transport, arena lifetime, retention, threads and the context types for v1.
 
 # Summary
 
-Add a universal implicit `context` to V, passed automatically to
-ordinary calls in the Odin/Jai sense, with scoped overrides.
-Every ordinary function has access to a well-defined `Context`
-with useful defaults; ordinary calls, methods, and compatible
-indirect calls forward the current context automatically. An
-override affects calls within its region; leaving that region
-restores the enclosing selection.
+Add an implicit `context` to V. Every function can read it, calls forward
+it without any annotation, and a `with` block overrides one of its fields
+for a region. Leaving the region restores the enclosing value.
 
-```v
-// no declaration anywhere; ordinary helpers forward automatically
-fn consume() {
-	// uses context.allocator
+```v ignore
+// Proposed syntax.
+fn consume() []int {
+	return [1, 2, 3] // allocated with context.allocator
 }
 
-fn helper() {
-	consume() // forwards the caller's context, no annotation
+fn helper() []int {
+	return consume() // forwards the caller's context, no annotation
 }
 
-fn run(alloc &Allocator) {
-	with alloc {
-		helper() // consume() observes alloc
+fn run(a arena.Allocator) {
+	with a {
+		values := helper() // consume() allocates in a
+		println(values)
 	}
+	// the enclosing allocator is selected again
 }
 ```
 
-Per-call explicit control remains available:
+A single call can be overridden too:
 
-```v
-with alloc {
-	config := read_config('conf.json')!
-}
-// explicit single-call override:
-config := read_config[allocator: alloc]('conf.json')!
+```v ignore
+config := read_config[allocator: a]('conf.json')!
 ```
 
-The first standard use case is the roadmap's: allocation contexts.
-Today only `veb` has implicit context passing, and that mechanism is
-hardcoded into the checker for veb's shapes. This RFC generalizes the
-passing convention itself so any library participates without opt-in
-plumbing, and so the compiler stops accumulating per-framework
-versions of the same passthrough.
+The first use case is the one of the roadmap: allocation contexts. An
+array built under one allocator keeps growing in that allocator, even
+after the region was left.
 
-Declared, type-matched implicit parameters (the former Option A,
-a Kotlin-style translation) are explicitly deferred: they may be
-proposed independently as a separate future RFC for typed
-implicit parameters. They are not the mechanism of this RFC.
+All code blocks that use `with`, `context`, a per-call override or
+`@[contextless]` show proposed syntax.
 
 # Motivation
 
-- The [V 0.6 roadmap](https://github.com/vlang/v/blob/master/ROADMAP.md)
-  lists "Contexts that are passed implicitly (e.g. for custom
-  allocation/memory management)" as an unchecked item.
-- V already implements the feature, but only for one framework.
-  `vlib/v/types/checker.v` (`insert_implicit_veb_ctx`,
-  `fn_needs_implicit_veb_ctx`) inserts a hidden `mut ctx Context`
-  parameter into veb handlers that return `veb.Result`, have an app
-  receiver, and declare no context parameter of their own. The same
-  special case is carried by three more passes:
-  `vlib/v/transform/comptime.v` (`method_has_implicit_veb_ctx`),
-  `vlib/v/markused/markused.v` (`markused_fn_needs_implicit_veb_ctx`),
-  and the ownership pass (see
-  `test_ownership_veb_implicit_context_arg_moves` in
-  `vlib/v/compiler_tests/ownership/ownership_test.v`). The
-  user-facing result is real and good; a veb handler uses `ctx`
-  without declaring it, from
-  [`examples/veb/cors/veb_cors_example.v`](https://github.com/vlang/v/blob/master/examples/veb/cors/veb_cors_example.v):
-
-  ```v
-  @[post]
-  pub fn (app &App) time() veb.Result {
-  	return ctx.json({
-  		'time': time.now().format_ss_milli()
-  	})
-  }
-  ```
-
-  The problem is that the mechanism is welded to veb: the recognizer
-  keys on `veb.Result`, app-shaped receivers, and the `Context`
-  type name. Any other framework in vlib that wants the same
-  property (`vlib/mcp` server contexts, session middleware, game
-  render contexts) would need its own compiler patch.
-- The allocator half of the roadmap item is already prototyped
-  in-tree as the *only* alternative to explicit threading: a
-  mutable, thread-local global. `vlib/v/profiler/context.v` defines
-  an `Allocator` interface (its comment says "Similar to Jai's
-  `context.allocator` design"), hangs it off
-  `@[thread_local] __global profiler_context`, and scopes it with
-  `push_allocator` / `pop_allocator`. That works locally, but it is
-  still hidden shared state: nested regions clobber each other when
-  the push/pop pairs are not perfectly disciplined, the value cannot
-  soundly cross a `spawn` boundary, and every allocating call in the
-  scope silently depends on whatever a `push` happened to install
-  somewhere else in the file.
-- Nothing connects library allocator types today: `vlib/dlmalloc`
-  defines its own `Allocator` struct, `vlib/sokol` aliases C's
-  `sapp_allocator`, and `vlib/v/profiler` has a third shape, so the
-  ecosystem cannot converge on one allocation story.
-
-Expected outcome: close the roadmap item with a design the community
-has compared and approved, implement it, and in a later step migrate
-veb onto it so the veb-only checker special case can be removed.
+- The [roadmap](https://github.com/vlang/v/blob/master/ROADMAP.md) lists
+  "Contexts that are passed implicitly (e.g. for custom
+  allocation/memory management)" for V 0.6 as an unchecked item.
+- V already has the runtime half. Module
+  [`arena`](https://github.com/vlang/v/blob/master/vlib/arena/README.md)
+  selects an allocator per thread with `push()` and `pop()`, and all
+  implicit V allocations below it follow the selection. What is missing
+  is a scoped construct that always restores the selection, one name for
+  reading it, and a place for values other than the allocator.
+- An array that outlives a nested arena region is unsafe to grow in it:
+  the new buffer comes from the inner arena, and dangles after its
+  `reset()`. The arena README has to ask users to reserve capacity
+  before `push()`. This is one of the problems that stopped the first
+  implementation, [vlang/v#35473](https://github.com/vlang/v/pull/35473).
+- [`@[allocator]`](https://github.com/vlang/v/blob/master/doc/allocator-contexts.md)
+  makes the allocator an explicit, mandatory parameter. Every helper
+  between the choice and the allocation must be annotated. That is right
+  for strict programs, and too much for the rest.
+- `vlib/v/profiler/context.v` has its own thread-local context with
+  `push_allocator` and `pop_allocator`. Only code that calls
+  `profiler.alloc` takes part in it.
 
 # Guide-level explanation
 
 ## What the context is
 
-Every ordinary V function has access to a well-defined `context`
-with useful defaults. No declaration is required to receive it
-and no signature change is required to forward it: ordinary
-calls, methods, and compatible indirect calls forward the
-current context automatically.
-
-Required contract:
+`context` is a value that belongs to the current thread. Every function
+can read it, and every call sees the value that its caller had. Adding an
+ordinary helper between an override and an allocation changes nothing.
+This is the central property of the Jai and Odin model.
 
 | Area | Behavior |
 |------|----------|
-| Availability | Ordinary functions observe a valid context. |
-| Propagation | Callees receive the caller's context unless overridden. |
-| Scoped overrides | An override affects its region; exit restores enclosing. |
-| Allocation participation | Listed allocation ops default to the selected allocator. |
-| Ownership | Existing allocations retain their allocator for grow/free. |
-| Boundaries | Defined for entry, `spawn`, foreign calls, contextless code. |
-| Explicit control | Per-region and per-call overrides stay available. |
+| Availability | Every function observes a valid context. |
+| Propagation | Callees see the caller's context unless it is overridden. |
+| Overrides | `with` for a region, `f[field: value]()` for one call. |
+| Allocation | Implicit allocations use `context.allocator`. |
+| Growth | An array grows in the allocator that owns its buffer. |
+| Lifetime | Leaving a region releases nothing. |
+| Threads | A new thread starts with the default allocators. |
 
-```v
-fn read_config(path string) !Config {
-	raw := read_bytes(path) // same ambient context, no annotation
-	return parse_config(raw)!
-}
-```
-
-Adding an ordinary helper between an override and an allocation
-preserves behavior. This is the central Jai/Odin property.
+`context` is not a keyword. A variable, parameter or import with that name
+shadows it, so code that uses `import context` or has a local named
+`context` keeps its meaning.
 
 ## The Context value
 
-```v
-pub struct Context {
-pub mut:
-	allocator      &Allocator
-	temp_allocator &Allocator
-	logger         &Logger
+There is one definition, in `builtin`:
+
+```v ignore
+// ImplicitContext is the type of `context`.
+pub struct ImplicitContext {
+pub:
+	allocator      ContextAllocator // serves implicit allocations
+	temp_allocator ContextAllocator // for short-lived data, chosen explicitly
+	logger         ContextLogger
 }
+
+// ContextAllocator is a copyable handle of an arena or of the heap.
+@[noinit]
+pub struct ContextAllocator {
+	handle voidptr // nil: V's ordinary heap
+}
+
+// ContextLogger is a copyable pair of a function and its user data.
+pub struct ContextLogger {
+pub:
+	log_fn fn (data voidptr, message string) = unsafe { nil } // nil: eprintln
+	data   voidptr
+}
+
+// log writes message with the selected logger.
+pub fn (l ContextLogger) log(message string) { ... }
 ```
 
-Defaults are provided by the runtime (system allocator, default
-logger).
+- `ContextAllocator` is the existing `arena.Allocator`, moved to `builtin`
+  with its methods. `pub type Allocator = ContextAllocator` stays in
+  module `arena`, so `arena.heap_allocator()`, `storage.allocator()` and
+  `arena.current_allocator()` are the ways to get one. As the struct is
+  `@[noinit]`, `builtin` also gets a low-level constructor from a handle,
+  which module `arena` uses.
+- The names are longer than `Context`, `Allocator` and `Logger`, because a
+  `main` module cannot declare a struct that has the name of a `builtin`
+  one, and many programs, such as most veb apps, declare `struct Context`.
+- The zero value is the default context: both allocators are the heap,
+  and the logger writes to stderr. No setup is needed before `main`, in
+  initializers, or on a thread that V did not create.
+- The fields can only be changed with an override. `context` cannot be
+  assigned to, and no mutable reference to it can be taken.
+- v1 has arenas and the heap only. Allocators with user-defined functions
+  are left for later: `free()` and growth would have to find the owner of
+  any pointer, which the runtime can do only for arenas.
 
-## Entry points and runtime construction
-
-Following Zig's `std.process.Init` precedent (entry boundary
-bundle only, not a forwarding model):
-
-- Program entry constructs the default `Context` before user
-  code runs. An explicit entry form (`fn main(ctx Context)`)
-  may observe it; plain `fn main()` observes the ambient
-  default implicitly.
-- A minimal context covers early/tool paths where the full
-  runtime is not ready yet; document which fields are valid
-  before `main`.
-- Foreign callbacks observe a defined default context and
-  cannot inherit a caller scope implicitly.
-- `spawn` copies the parent context at spawn time (no implicit
-  sharing afterwards).
-- Lifetime: distinguish the process-lifetime backing store
-  from scoped arenas. The acceptance example covers scope
-  exit, but implementations must state which allocator is
-  process-lifetime versus scoped.
-
-Functions marked `@[contextless]` receive no implicit context
-and cannot observe ambient overrides; they keep their existing
-signatures.
-
-## Explicit control
-
-A call may override context fields by name for that call only:
-
-```v
-alloc := &Allocator{ ... }
-config := read_config[allocator: alloc]('conf.json')!
-```
-
-Explicit supply overrides the ambient context for that call.
-It is also the disambiguator of last resort.
+The context types are non-owning. They have no string, array, map,
+interface or sum type fields, and **must not declare a method named
+`free`**: such a method is taken for a destructor, and that, not the
+fields, is what broke the generated `ContextAllocator__free` calls in
+vlang/v#35473. Use another name, such as `release`, or a plain function.
 
 ## Supplying a context for a region
 
-The `with` block evaluates its expression once at block entry
-and overrides the corresponding `Context` field for the whole
-block. Leaving the block restores the enclosing selection.
+`with` evaluates its expression once, overrides one field of `context`
+until the end of the block, and then restores the previous value. The
+type of the expression selects the field:
 
-```v
-with alloc {
-	// both calls observe alloc as context.allocator:
+- `ContextAllocator` (or `arena.Allocator`) sets `allocator`.
+- `ContextLogger` sets `logger`.
+- Any other type is a compile error.
+
+```v ignore
+with storage.allocator() {
+	// both calls allocate in storage:
 	cfg := read_config('conf.json')!
 	out := render_scene(scene)!
+	show(cfg, out)
 }
 ```
 
-Where blocks nest, the innermost `with` of the same field type
-wins, exactly the way a local shadows an outer local:
+Blocks nest. The innermost one of a field wins, as a local variable
+shadows an outer one:
 
-```v
-with test_alloc {
-	for i in 1 .. runs + 1 {
-		with per_run_alloc {
-			// context.allocator is per_run_alloc here
-			run_seed(i)
-		}
-	}
-	// context.allocator is test_alloc again out here
-}
-```
-
-To supply several fields over one region, nest:
-
-```v
-with alloc {
+```v ignore
+with outer.allocator() {
 	with logger {
-		// allocator binds to alloc, logger to logger
-		node := build_tree(data)!
-	}
-}
-```
-
-Scoped reassignment uses a nested block or an explicit
-statement, not silent re-reads of the entry expression:
-
-```v
-with warmup_arena {
-	for i in 1 .. runs + 1 {
-		if i >= warmup_runs {
-			with steady_arena {
-				run_seed(i)
+		for i in 0 .. runs {
+			with per_run.allocator() {
+				run_seed(i) // per_run and logger
 			}
-		} else {
-			run_seed(i)
+			per_run.reset()
 		}
 	}
+	// outer, and the previous logger
 }
 ```
 
-## Propagation through ordinary calls
+The previous value is restored however the block is left: at its end, by
+`return`, `break`, `continue` or error propagation with `!` and `?`, and
+when a panic unwinds the block to a `recover()`. A returned
+expression is evaluated before that, so it still uses the override.
+`defer` blocks registered in the `with` block run before the restore;
+`defer(fn)` blocks run at the end of the function, with the context that
+is current there.
 
-Ordinary functions forward the current context automatically.
-No declaration is required on intermediaries:
+`with` is a contextual keyword. It starts a block only at the beginning of
+a statement, when an identifier follows on the same line. Existing
+names, like the parameter of `string.replace(rep string, with string)` or
+a method `with()`, remain valid.
 
-```v
-fn consume() {
-	// uses context.allocator
+`temp_allocator` has the same type as `allocator`, so `with` cannot set
+it. Use a per-call override for that. To allocate temporary data, select
+it as the allocator:
+
+```v ignore
+with context.temp_allocator {
+	scratch := build_index(data)
+	report(scratch)
+}
+```
+
+## Overriding one call
+
+Brackets with field names override the context of a single call:
+
+```v ignore
+config := read_config[allocator: a]('conf.json')!
+run_pass[temp_allocator: scratch, logger: l](mut state)
+```
+
+The override expressions and the arguments are evaluated first, in the
+caller's context. The override then lasts until the call returns. It works
+for functions, methods and function values. It is not allowed on the call
+of a `spawn` or `go`.
+
+## Memory and lifetimes
+
+A `with` block selects an allocator. It does not manage memory:
+
+- **Leaving the block releases nothing.** Values allocated in an arena
+  stay valid until its `reset()` or `free()`.
+- **`reset()` and `free()` stay explicit, bulk and unconditional.** They
+  invalidate everything in the arena. Live values do not keep it alive.
+  As today, both panic while the arena is still selected.
+- **The caller keeps the arena alive**, for as long as its handles and
+  values are used. Clone values that must outlive it.
+- **An open temporary scope owns what grows in it.** An array of an arena
+  that grows between `temp_begin()` and `temp_end()` of that arena gets its
+  new buffer in the scope, and dangles after `temp_end()`. Reserve its
+  capacity before the scope, end the scope with `temp_keep()`, or push to a
+  `.clone()` made in another allocator.
+
+An existing array grows where it is:
+
+```v ignore
+import arena
+
+fn first_squares() []int {
+	return [0, 1, 4] // in context.allocator
 }
 
-fn helper() {
-	consume() // forwards the caller's context
+fn helper() []int {
+	return first_squares()
 }
 
-fn run(alloc &Allocator) {
-	with alloc {
-		helper() // consume() observes alloc
+fn main() {
+	mut a := arena.new()
+	defer { a.free() }
+	mut on_heap := [1, 2]
+	mut values := []int{}
+	with a.allocator() {
+		values = helper()
+		on_heap << 3
+		assert !a.owns(on_heap.data) // a heap array stays on the heap
+	}
+	values << [9, 16, 25, 36]
+	assert a.owns(values.data) // grown in a, after the block was left
+	others := helper()
+	assert !a.owns(others.data) // new storage uses the enclosing allocator
+}
+```
+
+## Threads
+
+`spawn`, and `go` on a native thread, start the new thread with:
+
+- the default `allocator` and `temp_allocator`, which is the heap that
+  lives as long as the process;
+- a copy of the other fields, in v1 the `logger`, taken when `spawn` is
+  executed. Later overrides on either side are not shared. What
+  `logger.data` points to must be safe to use from both threads.
+
+The parent's allocator is not copied, because an arena can be active on
+one thread at a time only. There is no compile error either: the `with` is
+often in a caller, and whether a handle is an arena is known only at run
+time. A worker that wants an arena gets an ordinary argument:
+
+```v ignore
+fn worker(allocator arena.Allocator, job Job) {
+	with allocator {
+		process(job)
 	}
 }
+
+spawn worker(job_arena.allocator(), job)
 ```
 
-Helper chains share the context of whichever function invoked
-the chain, and inserting a hop in the middle is a no-impact
-change. This acceptance property is required.
+Selecting an arena that is active on another thread panics, as today. Wait
+for the workers before the arena is reset or freed.
 
-## Ambiguity
+## Entry points and foreign code
 
-Two `with` bindings for the same context field at the same
-scope depth are an error; pass explicitly instead. Nesting is
-not ambiguity: the inner binding shadows the outer one.
-
-```text
-error: two matching context values of type `&Allocator` are in
-scope; pass one explicitly with `read_config[allocator: ...]`.
-```
-
-Proposed sample messages (wording open to bikeshedding):
-
-- `` error: two matching context values of type `&Allocator` are
-  in scope; pass the context argument explicitly. ``
-- `` error: `spawn` copies the parent context at spawn time; it
-  does not share later overrides. ``
+- `main`, tests and initializers start with the default context.
+- `@[contextless]` on a function runs its body with the default context
+  and restores the caller's afterwards. It does not change the signature,
+  the type or the calling convention of the function.
+- A V function that foreign code calls, as a callback or through
+  `@[export]`, sees the context of the thread it runs on. That is the
+  default on a foreign thread. On a V thread, for example in a `qsort`
+  comparison, it is the one of the code that called C. Mark the function
+  `@[contextless]` if it must not see it.
 
 ## What does not change
 
-- `veb` keeps working exactly as today, special case included,
-  until it migrates onto the ambient context (timeline below).
-- Named arguments, default values, `?`/`!` handling, variadic
-  parameters, and comptime reflection keep their current meanings.
-- `@[contextless]` functions keep their existing signatures and
-  never observe ambient overrides.
+- Function signatures, function types and the C ABI.
+- Programs that use none of the new constructs, except for the growth rule
+  of arrays in programs that already use arenas.
+- `@[allocator]` and `-explicit-alloc` (see below).
+- veb. Its `ctx` is an ordinary parameter that the compiler adds to
+  handlers. It holds the strings, arrays and maps of one request, so it
+  cannot become a field of a non-owning `ImplicitContext`. Replacing that
+  special case is out of scope.
+- `context.Context` of module `context`, which carries deadlines and
+  cancellation and is passed explicitly.
 
 # Reference-level explanation
 
-## Calling convention
+## Transport
 
-- Every ordinary function takes an implicit `context` parameter
-  (a pointer to `Context`). The compiler selects the value at
-  compile time; the value travels at runtime like any argument.
-- Defensible claims only: no runtime search, no required
-  thread-local stack, cost equivalent to the corresponding
-  explicit arguments. Functions marked `@[contextless]` keep
-  their existing signatures.
-- Odin implements the same property with an implicit argument;
-  it needs no runtime type search. The trade-off to weigh is
-  one common context argument versus selectively added typed
-  arguments, with inlining qualified on hot paths.
+The context lives in per-thread storage. Nothing is passed as an argument.
 
-## Binding rules
+- `allocator` has no slot of its own. Reading it returns the selection of
+  the arena runtime, the thread-local `g_arena_top` in
+  `vlib/builtin/arena_notd_no_builtin_arena.c.v`, as
+  `arena.current_allocator()` does. `with`, `Arena.push()`,
+  `Allocator.run()` and `@[allocator]` therefore always agree.
+- The other fields are in one thread-local variable of `builtin`, which is
+  zero-initialized.
 
-1. Ordinary calls forward the current context automatically.
-   Intermediaries need no annotation (see `helper` example).
-2. A `with` block evaluates its expression once at entry,
-   overrides the matching `Context` field for its region, and
-   restores the enclosing value on exit. Inner `with` of the
-   same field shadows outer `with`; same-depth duplicates are
-   an error.
-3. Per-call override (`f[allocator: expr]`) replaces the field
-   for that call only. `expr` is evaluated when the call
-   executes.
-4. Function values use invocation context: obtaining a value
-   under allocator A and invoking it under allocator B uses B.
-   Capturing a context at creation is a separate explicit
-   operation (closure/environment adapter) with ordinary
-   lifetime rules; a captured short-lived arena must not
-   outlive its use. FFI callbacks are a separate boundary with
-   explicitly defined context (default or contextless).
-5. `spawn` copies the parent context at spawn time. Later
-   overrides in either side are not shared. Program entry,
-   foreign entry, and `@[contextless]` boundaries are defined
-   per the Context-value section.
-6. Deferred functions registered inside a `with` block observe
-   the block's override for calls they make while it is active,
-   following normal scoped-restore rules.
+| Operation | Cost |
+|-----------|------|
+| call, function value | none |
+| read of `context.field` | one thread-local read |
+| `with`, per-call override, `@[contextless]` | save and set, then restore on each exit path |
+| `spawn` | copy of the logger into the thread's arguments |
+| allocation | as today: one atomic check until the first arena exists, then a thread-local read |
 
-## Value read semantics
+Since nothing is passed, function values, interface methods and closures
+need no special rule: they observe the context of their invocation, not of
+their creation. A closure that needs the earlier allocator captures the
+handle and uses `with` in its body.
 
-- A `with` block evaluates its expression once at block entry.
-  It does not re-evaluate per resolving call. `with
-  acquire_allocator()` therefore acquires once, not once per
-  call. Refactoring the body does not change acquisition count.
-- A stable value with explicit scoped updates is the rule for
-  scoped allocation: the region's allocator is fixed unless a
-  nested `with` overrides it.
-- Explicit per-call supply (`f[allocator: expr]`) reads `expr`
-  when the call executes.
+## Lowering
 
-## Runtime mechanism
+`with a { body }` for an allocator becomes the existing scope operation of
+the arena runtime:
 
-- Resolution is compile-time (which value to pass is decided
-  statically). Transport is runtime: the context pointer travels
-  as an implicit argument, cost equivalent to the corresponding
-  explicit arguments.
-- No runtime search for a matching context and no required
-  thread-local context stack.
-- Odin uses the same shape: the compiler obtains the context
-  pointer when emitting an ordinary call. The trade-off to
-  document is one common context argument versus selectively
-  added typed arguments.
-- A callee reached over several hops receives the invocation
-  context. Nothing re-resolves per frame beyond normal
-  forwarding.
-- Ownership: context arguments follow the same parameter-move
-  rules as written-out arguments. The existing veb test
-  (`test_ownership_veb_implicit_context_arg_moves`) already
-  anchors the same semantic for the veb-inserted `ctx`.
-- Checker bookkeeping is per call site, computed during the
-  existing scope walk, so it is compatible with the parallel
-  checker.
-
-## The allocation contract
-
-This RFC includes the allocator behavior; it is not deferred.
-
-Participation: array creation and growth, map creation, string
-allocation, explicit heap allocation, and allocating stdlib
-functions default to `context.allocator`. The design also states
-its relation to V memory modes (GC / autofree / `-gc none`):
-where collection is GC-rooted, the context selects the backing
-arena for new storage where the implementation supports it;
-existing GC semantics are otherwise unchanged and are called
-out per operation in implementation.
-
-Ownership: choosing an allocator for new storage and retaining
-the allocator that owns existing storage are separate. An
-array created while A is active and later grown or freed while
-B is active uses its retained allocator for growth and release,
-following Odin dynamic-array behavior (`reserve` uses the
-retained allocator once set; `delete` frees through
-`array.allocator`). Merely consulting the current context at
-every operation is insufficient and is not the rule.
-
-Acceptance example (required):
-
-1. Establish allocator A for a scope (`with A`).
-2. Call an ordinary helper that calls another ordinary helper
-   or callback, with no context annotations in that chain.
-3. Create a collection through the supported allocation API.
-4. Leave the override scope.
-5. New allocations use the enclosing allocator, while the
-   existing collection still grows/frees with A.
-
-Staging is allowed for implementation, but the contract above
-is part of the design.
-
-## veb migration
-
-## veb migration
-
-Veb adopts the ambient context in source. The veb `Context`
-becomes a projection of the ambient `Context` (or a field of
-it) rather than a hardcoded checker special case:
-
-```v
-// before (special cased in the checker):
-pub fn (app &App) index() veb.Result {
-	return ctx.text('ok')
-}
-
-// after: ordinary function observing the ambient context
-pub fn (app &App) index() veb.Result {
-	return context.logger.text('ok')
+```v ignore
+{
+	selection := unsafe { a.enter() }
+	defer { unsafe { selection.leave() } }
+	// body
 }
 ```
 
-Once the source form is in wide use, `fn_needs_implicit_veb_ctx`
-and its three sibling passes become redundant and are deleted.
+V's `defer` belongs to the enclosing block, and covers early exits,
+error propagation and panic unwinding. Without a `recover()` in the
+program a panic ends it, and there is nothing to restore. For the logger
+the lowering saves and sets the thread-local field instead. The same
+lowering serves a per-call override, around the call, and a
+`@[contextless]` body.
+
+The checks of `enter` and `leave` remain. Selecting an arena that is active
+on another thread, or leaving the block with an arena that was pushed in it
+and not popped, panics. This also holds for the body of a
+`@[contextless]` function.
+
+`@[contextless]` is allowed on functions and methods, including generic
+ones, and not on types, operators, closures or interface methods. It cannot
+be combined with `@[allocator]`.
+
+## Allocation contract
+
+New storage uses `context.allocator`: array and map creation, strings,
+string builders, `&T{}`, closures, and everything else that reaches V's
+allocation functions, including inside vlib. This is what an active arena
+does today.
+
+**Growing an array uses the allocator that owns its buffer.** This is for
+all operations which replace the buffer of an existing array: `<<`,
+`insert`, `prepend`, `ensure_cap`, `grow_cap`, and the first append,
+insertion or removal on a slice, which gives it its own buffer.
+`strings.Builder` is an array, and follows the same rule.
+
+| Current buffer | New buffer |
+|----------------|------------|
+| none (`[]T{}` without `len` or `cap`) | `context.allocator` |
+| in a live arena | the same arena |
+| on the heap | the heap, also inside `with` |
+| not managed by the array, e.g. a view of a fixed array | `context.allocator` |
+
+Retention begins with the first buffer, so an array that is declared empty
+belongs to the allocator of its first push.
+
+The owner is found from the address of the buffer, with the lock-free
+registry lookup that `free()` already uses (`arena_owner(ptr)`). The buffer
+header stores no owner: that would cost 16 bytes for each array buffer of
+every V program, because the header is padded to keep the data aligned.
+There is one lookup per growth, not per push, and none before the program
+creates its first arena. Allocating an uninitialized buffer in the owning
+arena, or on the heap while an arena is selected, needs a new function in
+`builtin`, next to `v_arena_calloc_in`.
+
+Growth in an arena is allowed when the arena is inactive, or on the
+allocator stack of the current thread. Otherwise it panics, as
+`v_arena_calloc_in` does today:
+
+```text
+arena: allocation in an arena active on another thread or being modified
+```
+
+Two threads must not grow arrays of one inactive arena at the same time
+either, even if each has its own array: the bump allocator is shared, and
+the second thread gets this panic when the two allocations overlap. So a
+thread that will grow an array from an arena which other threads use clones
+it first. Users synchronize `reset()` and `free()` with all threads that use
+the arena.
+
+An arena with an open temporary scope allocates above the mark of the
+innermost one. An array of this arena that grows then, whether the arena is
+selected or not, has its buffer in the scope, and `temp_end()` releases it.
+The remedies are those in [Memory and lifetimes](#memory-and-lifetimes).
+
+What stays as it is:
+
+- `free()` of arena memory does nothing. The outgrown buffer remains in the
+  arena until it is reset.
+- `realloc_data` and `v_realloc` of arena memory copy it to the current
+  allocator, when it cannot grow in place. Code that calls them relies on
+  this, and `test_realloc_copies_arena_memory_out_after_pop` checks it.
+- Maps grow in the current allocator. Strings are immutable, and each
+  operation creates a new one there. Retention for maps, whose storage is
+  several buffers and the cloned keys, can be proposed later.
+- The elements of an array are not moved. A string made in an arena and
+  pushed to a heap array still points into that arena.
+- `-prealloc` builds. Their arenas have no address registry, so arrays grow
+  in the current allocator there.
+- The garbage collector. Under Boehm GC the heap is the GC heap, and arena
+  chunks are scanned.
+
+This changes a shipped rule. Today a growing array takes its new buffer
+from the current allocator, as `vlib/arena/README.md` and
+`doc/allocator-contexts.md` say. Programs that use arenas see four
+differences:
+
+- An array that was built in an arena and grows after `pop()` leaves the
+  arena today, and will stay in it. Code that relies on the move has to call
+  `.clone()` after `pop()`.
+- Threads that each grow their own array, all built in one popped arena,
+  work today, because the new buffers come from the heap. They will panic,
+  depending on timing. Each thread has to clone its array first, or use an
+  arena of its own.
+- A heap array that grows while an arena is selected moves into the arena
+  today, and dangles after `reset()`. It will stay on the heap. This removes
+  a bug, but with `-gc none` the outgrown buffers are on the heap too, where
+  `reset()` no longer reclaims them. Reserving the capacity avoids them.
+- An array of a popped arena that grows while a temporary scope of the arena
+  is open gets a heap buffer today, which survives `temp_end()`. It will be
+  in the scope, and dangle after it.
+
+Both documents are updated together with the implementation.
+
+Acceptance test (required), as in the example in
+[Memory and lifetimes](#memory-and-lifetimes):
+
+1. Select arena A with `with`.
+2. Call a helper that calls another helper, without annotations.
+3. The inner helper creates an array that has a buffer, such as a
+   non-empty literal or `[]int{cap: 2}`. The buffer is in A.
+4. Leave the block.
+5. New allocations use the enclosing allocator, while growing the array
+   keeps it in A, also when another arena is selected by then.
+6. `A.free()` releases all of it.
+
+## `@[allocator]` and `-explicit-alloc`
+
+Both were added to V after 0.5.3, by
+[vlang/v#33452](https://github.com/vlang/v/issues/33452), and keep their
+meaning:
+
+- `@[allocator]` adds an ordinary first parameter. A call without it, from
+  a function that has none to forward, is a compile error.
+- The implicit context never satisfies such a call, whether it is the
+  default one or was set by `with`. Pass it on explicitly:
+  `make_values(context.allocator, 4)`.
+- It does not satisfy `-explicit-alloc` either. Allocating application
+  functions must still be annotated.
+- Inside an annotated body `context.allocator` is the allocator that was
+  passed, because the body selects it for its implicit allocations.
+
+Use `@[allocator]` when a missing choice should be an error, and `with`
+when the default is fine.
+
+## Coroutines
+
+With `-use-coroutines`, a detached `go` may run as a coroutine, which
+shares the thread, and with it the thread-local state, with other
+coroutines. The C backend has a gate for this: programs that use scoped
+arenas or `recover()` run detached `go` calls on native threads
+(`allows_coroutine_spawns` in `vlib/v/gen/c/cleanc.v`). The gate is
+extended to programs that use `with`, a per-call override or
+`@[contextless]`. No rule about yielding inside `with` is needed.
+
+## Supported builds
+
+`context`, `with`, per-call overrides and `@[contextless]` are supported
+where allocator contexts are: the C backend with `-gc none` or Boehm GC.
+Other backends, `-prealloc`, `-gc vgc`, `-d no_builtin_arena`, and the
+ownership, autofree, profiling, call tracing and coverage modes report a
+compile error instead of allocating elsewhere. Support for the ownership
+modes can follow, as the context types need no destructors.
 
 ## Implementation notes
 
-For compiler reviewers; if the RFC is accepted, an implementation
-plan with exact diffs follows.
+- **Parser**: the `with` block, and `name:` inside call brackets.
+- **Checker**: resolves `context` when nothing else has that name, selects
+  the field of `with` by type, and rejects everything else. No call is
+  rewritten, so the parallel checker is not affected.
+- **Transformer**: lowers the constructs to saves, `defer` and restores.
+- **C backend**: the thread-local variable, the copy for `spawn`, and the
+  coroutine gate.
+- **builtin**: the types, and the retained growth of arrays.
+- **vfmt**: keeps the source form of the new syntax.
 
-- **Parser** (`vlib/v/parser/parser.v`): `with` is a new block
-  statement with exactly one initial sub-expression, evaluated
-  once at entry with scoped restore on exit.
-- **Checker** (`vlib/v/types/`): every ordinary function carries
-  the implicit context; forwarding is automatic. Same-depth
-  duplicate `with` for one field is an error.
-- **cgen / backends**: emit the implicit context argument (one
-  pointer). `@[contextless]` functions emit no such argument.
-- **Transform and comptime**: context is exposed to comptime
-  function metadata only as the implicit convention requires;
-  details in unresolved questions.
-- **Dynamic backends and the interpreter**: same forwarding;
-  no thread-local lookup on the hot path.
+Sample messages:
 
-# Amendment: v1 lifetime, spawn and ownership rules
-
-This section resolves the blocking questions raised when the first
-implementation attempt (vlang/v#35473) was closed, before reserving
-syntax. It supersedes the corresponding unresolved questions in the
-sections above.
-
-## Ownership-safe `Context` value
-
-`Context` and its fields are **non-owning POD values**: no `string`,
-`array`, `map`, `interface`, `sum type`, or method named `free`/`drop`.
-An allocator slot is a plain handle (`u64` or `voidptr`) plus module-level
-dispatch functions; a logger slot is a plain function pointer. The
-ownership and autofree passes therefore never synthesize destructor
-calls for context values, which fixes the generated
-`ContextAllocator__free` failure. Thread-local storage for the ambient
-context is process-lifetime and is not a V heap object subject to
-destruction.
-
-## Retained allocator and arena lifetime
-
-The RFC's ownership rule and acceptance example are kept, with an
-explicit lifetime rule for scoped arenas:
-
-- Each array's backing buffer records its owning allocator in its
-  allocation header when the buffer is first created (or uses the
-  process-lifetime system allocator by default). `ensure_cap` and
-  `free` use that retained owner, never `context.allocator`; copying
-  an array header preserves the owner. This makes growth of an
-  existing collection use allocator A even after leaving `with A`,
-  satisfying acceptance step 5.
-- A scoped arena allocator retained by a live allocation **pins** the
-  arena: leaving the `with` block pops the arena from the thread's
-  selection stack but does not release its chunks. `v_arena_realloc_in`
-  grows a buffer inside its owning arena rather than copying it out to
-  the current selection. Arena ownership is reference-counted through
-  the control block, so `Arena.free()` detaches the user's handle
-  while chunks stay alive until the last retained owner drops;
-  `Arena.reset()` is rejected while pinned.
-- Raw `v_realloc` / `realloc_data` calls without an owner keep their
-  existing copy-out behavior (required by
-  `test_realloc_copies_arena_memory_out_after_pop`). Map and string
-  growth follow the same retained-owner rule where supported; GC /
-  autofree / `-gc none` retain their existing collection semantics,
-  with the context selecting the backing allocator only for new
-  storage.
-
-This resolves the conflict between the acceptance example and V's
-current arena realloc behavior by restricting retention to
-arena-backed collections with pinned owners rather than changing
-untyped `realloc` globally.
-
-## `spawn`, coroutines, FFI and `@[contextless]`
-
-- **Spawn copies the context value at spawn time.** The allocator slot
-  is thread-affine: passing an active scoped-arena handle to a spawned
-  thread does not authorize use. It is a compile error to `spawn`
-  inside a `with` that selects a scoped arena unless the spawned call
-  supplies an explicit child-owned or process-lifetime allocator. The
-  parent must keep any arena alive until its workers terminate.
-  Cancellation propagation remains out of scope for v1.
-- **Coroutines (`go`) share the OS thread** and therefore share
-  `__v_context` and the arena selection stack; `with` must not
-  straddle a yield, enforced by the existing coroutine spawn gate.
-- **`@[export]` functions are contextless by default**: C ABI is
-  unchanged, entry resets the ambient context to default and restores
-  it on exit. An exported function that needs a context declares an
-  explicit positional `ctx` or `allocator` parameter. Foreign
-  callbacks never inherit an ambient selection.
-- **`@[contextless]` is a body-level boundary**, not a calling
-  convention or type qualifier: function values keep a single ABI and
-  invocation-context semantics. It is allowed on concrete methods and
-  generic functions, disallowed on types and operators, and mutually
-  exclusive with `@[allocator]` and veb's implicit `ctx`.
-
-## Reconciliation with `@[allocator]`
-
-V 0.6 added declared allocator contexts (`@[allocator]`,
-`-explicit-alloc`). `context.allocator` becomes the single slot that
-`@[allocator]` reads and publishes; forwarding to annotated callees
-uses the ambient context instead of AST rewriting. `-explicit-alloc`
-build restrictions (C backend, `-gc none` / Boehm) and the rule that
-`spawn` requires an explicit allocator remain in force.
+```text
+error: `with` expects an `arena.Allocator` or a `ContextLogger`, not `int`
+error: `context` cannot be modified; use `with` or a per-call override
+error: a context override cannot be used with `spawn`; pass an argument
+```
 
 # Drawbacks
 
-- `with` is a new reserved word; V's reserved-word budget is
-  deliberately small. The keyword earns its place by being
-  greppable and unambiguous, but it is a cost.
-- Implicit flow is exactly that: not every input of every call
-  appears at the call site. V's design culture is explicit; this
-  RFC argues the Jai/Odin goal requires automatic forwarding,
-  and the trade is scoped overrides plus explicit per-call
-  control, but the trade should be called out and weighed.
-- Same-field nested `with` blocks shadow rather than merge; two
-  libraries scoping the same field over overlapping regions
-  must be mutually aware at the composition point.
-- Calling convention grows an implicit argument on every
-  ordinary call; `@[contextless]` exists as the opt-out, and
-  hot-path cost must be qualified with inlining data, not
-  asserted as zero.
+- Not every input of a call appears at the call site. V's culture is
+  explicit. Scoped overrides, per-call overrides and `@[allocator]` limit
+  this cost, but do not remove it.
+- The context is per-thread state. The type system does not see it, a
+  function cannot declare which fields it reads, and a new thread starts
+  without the parent's allocator.
+- Each override saves and restores state on all exit paths, and each read
+  of a field is a thread-local access, which is slower than a register or
+  an argument on some platforms and in shared libraries.
+- The lifetime of an arena is not checked. A value that is used after
+  `reset()` is a bug that the compiler does not report. Retention makes one
+  case more likely: an array that left the arena when it grew before, now
+  stays in it, or in its open temporary scope.
+- Growing an array can now touch an arena that the code around it does not
+  select. Threads that grow different arrays of one inactive arena panic
+  depending on timing, which tests can miss.
+- One more contextual keyword.
 
 # Rationale and alternatives
 
-Commenters: this RFC now recommends Option F. Option A is no
-longer the primary design; it is retained below as a separate
-future typed-implicits proposal, independent of this RFC.
+## Per-thread slot or hidden argument
 
-## Option F - Universal implicit context (recommended)
+The first version of this RFC passed a hidden pointer to `Context` with
+each call, as Jai and Odin do. A per-thread slot is better for V:
 
-```v
-// no declaration anywhere; every proc and every call is ambient
-fn read_config(path string) !Config {
-	raw := read_bytes(path) // allocates via the ambient context
-	return parse_config(raw)!
-}
-```
+- The arena runtime already has the slot, and the allocation functions read
+  it. An argument would be a second copy that has to be kept in step.
+- A hidden argument changes the ABI of each function. Function values would
+  need two kinds of types or adapters, as exported functions and C callbacks
+  cannot receive it.
+- It adds an argument to every call, also in programs that never use it.
 
-Recommended because it delivers the stated Jai/Odin goal:
-ordinary helpers forward automatically, scoped overrides affect
-their region, and allocation participation plus ownership are
-specified. One common context argument replaces selectively
-added typed arguments; `@[contextless]` is the opt-out.
+The price is the thread-local access and the save and restore described
+above, and that coroutines need the gate.
 
-## Option A - Declared context parameters (future separate proposal)
+## Declared context parameters
 
-Formerly recommended; now explicitly deferred. Bracket
-declaration (`fn f[ctx &Allocator]`), `with` supply, enclosing
-declarations, exact-type matching; Kotlin-style translation.
+`fn f[ctx &Allocator](...)`, filled in by type from enclosing declarations,
+as in Kotlin. This does not forward through unannotated helpers, which is
+the goal here. `@[allocator]` covers the declared case for allocators.
+General typed implicit parameters can be proposed separately.
 
-Retained only as a possible independent follow-up for general
-typed implicit parameters. It is not the mechanism of this
-RFC, and adopting it later must be an explicit decision to
-pursue a different feature from the Jai/Odin model. It does
-not deliver automatic forwarding through unannotated helpers
-without added inference rules, and it leaves allocation
-behavior unchanged by design.
+## Magic parameter names or attributes
 
-## Option B - Magic-parameter recognition
+The compiler could fill in any parameter named `ctx`, or one marked
+`@[context]`. Both need a declaration in each helper. The first also gives
+a meaning to the spelling of a name, so that a rename changes behavior.
 
-Veb's approach, generalized to shapes: the compiler recognizes
-any parameter named `ctx` (or another reserved name) of a type
-that declares itself a context, and threads it implicitly:
+## A library construct only
 
-```v
-// nothing at the signature identifies a context explicitly
-fn read_config(alloc &Allocator, path string) !Config { ... }
-```
+`arena` with `push()`, `pop()` and `Allocator.run()` is this option, and
+stays available. It has no block syntax that restores the selection on each
+exit, and no common place for other fields.
 
-Rejected, but kept on the table because it is the smallest-syntax
-option: it turns an ordinary parameter into a semantic one based
-on spelling alone, degrades renames into behavior changes, and
-gives no way to declare that a function does *not* want ambient
-supply. Veb survives under this model only because its shapes
-(veb.Result, app receiver) are narrow and stable.
+## Ending the arena with the block, or counting references
 
-## Option C - Attribute-marked context parameters
+`with` could release its arena at the end, but then no value could leave
+the block. Values could also keep their arena alive with a reference count.
+Arena values are not freed one by one, so the count would never reach zero,
+and the arena could never be reused. This would also give up the bulk
+release that arenas exist for.
 
-Reuse `@[...]` (per the pending RFC
-[vlang/rfcs#35](https://github.com/vlang/rfcs/pull/35)) to mark
-`@[context]` on parameters (waiting for attributes to land first):
+## Doing nothing
 
-```v
-@[context]
-fn read_config(alloc &Allocator, path string) !Config { ... }
-```
+The roadmap item stays open, and libraries keep their own thread-local
+contexts.
 
-Rejected as the primary transport: attributes are inert data read
-at comptime by design, so a runtime behavior (parameter
-transport) driven from a declarative attribute mixes models.
-It also couples this RFC's availability to the attributes RFC's
-landing. It remains listed as an unresolved question whether a
-compatibility alias should exist once both are in the tree.
-
-## Option D - Formalized ambient context
-
-Generalize the in-tree prototype
-(`vlib/v/profiler/context.v`): `@[ctx] __global thread-local
-contexts` and a `with_allocator(alloc) { ... }` construct that
-pushes and pops:
-
-```v
-with_allocator(alloc) { // pushes on entry, pops on exit
-	...
-}
-```
-
-Rejected as the primary mechanism: it remains mutable thread-ambient
-state; the value lives in ambient machinery the type system
-cannot see, so it cannot soundly cross `spawn` boundaries, and
-nested same-type regions still effectively overwrite each other.
-Kept in the list because it is an available *library* idiom
-implementable on top of the ambient context, not instead of it.
-
-## Option E - Status quo
-
-Keep manual threading everywhere in libraries (Zig-style
-allocator passing in all signatures, Go-style `context.Context`)
-and keep veb's compiler special case as the only implicit case.
-Rejected because it is precisely the problem statement: the
-roadmap item stays open, each new framework asks for its own
-compiler patch, the thread-local prototype in `vlib/v/profiler`
-remains the most powerful tool available, and the ecosystem's
-allocator shapes keep diverging.
-
-## Option F - Odin-style universal implicit context
-
-See recommendation above. Prior rejection reasons are withdrawn
-as primary objections; costs are documented as trade-offs
-(one implicit argument per ordinary call, `@[contextless]`
-opt-out, scoped-restore discipline) rather than rejections.
-
-What Odin proves and this RFC adopts: zero-annotation contexts
-work at ecosystem scale, and stdlib defaults make it pay for
-everyone. The two-region temp-arena convention and the vlib
-affordance inventory are part of this RFC's allocation
-contract, not a later pass.
-
-## Smaller choices already made (challenge if wrong)
-
-- `with` evaluates once at entry with scoped restore. No
-  per-call re-read of the entry expression.
-- Inner `with` of the same field shadows outer `with`;
-  same-depth duplicates are an error resolved by explicit
-  per-call supply.
-- Invocation context for function values; capture is explicit
-  with ordinary lifetime rules.
-- One reserved word (`with`) in this RFC. Explicit per-call
-  supply reuses the struct-init `name: value` shape.
-- Nothing in this RFC requires a cross-dependency on the pending
-  attributes RFC.
-
-Comparison table (primary column is F; A is a future separate
-proposal, not a competing primary):
-
-|                         | F. Universal context (primary) | A. Declared params (future) | B. Magic `ctx` | C. Attr-marked | D. Ambient globals | E. Status quo |
-|-------------------------|--------------------------------|-----------------------------|----------------|----------------|--------------------|--------------|
-| Declaration             | none (built-in)                | `[ctx &Allocator]`          | plain `ctx`    | `@[context]`   | `@[ctx] __global`  | none         |
-| Explicit supply         | `f[allocator: v]`              | `f[ctx: v]`                 | ordinary arg   | attr syntax    | push/pop           | argument     |
-| Region supply           | `with v { ... }` (once, scoped)| `with v { ... }`            | push/pop       | not expressed  | built-in           | manual       |
-| Forwarding              | automatic                      | declared-only               | implicit       | implicit       | ambient            | manual       |
-| Cross-thread            | copy at spawn                  | explicit only               | explicit only  | not usable     | manual             | manual       |
-| Runtime cost            | implicit arg per call          | explicit-arg equiv          | explicit-equiv | explicit-equiv | thread-local       | none         |
-| New keyword(s)          | 1 (`with`)                     | 1 (`with`)                  | 0              | 0              | 2+                 | 0            |
-| Backward compatible     | `@[contextless]` opt-out       | yes                         | ambiguous      | yes            | yes                | yes          |
-| Kills veb special case  | yes (projection)               | planned follow-up           | eventually     | eventually     | no                 | no           |
+|                          | This RFC          | Hidden argument    | Declared parameters | Library only |
+|--------------------------|-------------------|--------------------|---------------------|--------------|
+| Unannotated helpers      | yes               | yes                | no                  | yes          |
+| Function types and ABI   | unchanged         | changed            | new kind            | unchanged    |
+| Cost of a call           | none              | one argument       | the arguments       | none         |
+| Cost of a read           | thread-local read | load               | none                | thread-local read |
+| Cost of an override      | save and restore  | copy of the struct | none                | save and restore |
+| New threads              | default allocators, copied logger | explicit choice | explicit | default allocator |
+| New syntax               | `with`, `f[x: v]` | `with`, `f[x: v]`  | `with`, `[ctx T]`   | none         |
 
 # Prior art
 
-- **Jai**: Blow describes an implicit context pointer carrying
-  facilities such as the allocator and logger, with allocator
-  changes affecting downstream code using that mechanism. This
-  RFC follows that pointer-passing shape, not a per-thread
-  global. Do not conflate it with the mutable thread-local
-  prototype in `vlib/v/profiler/context.v`.
-- **Odin**: the systems-language precedent for the roadmap item.
-  Every scope has an implicit, scope-local `context` value passed
-  by pointer to calls using the Odin calling convention. The
-  universal `Context` struct carries a general allocator, a temp
-  allocator, a logger, and related slots; allocation builtins
-  default to the current context, so libraries interoperate
-  without opt-in. Calling convention is part of procedure-type
-  compatibility. Corrections applied in this revision:
-  context assignment creates/updates the scoped context and
-  subsequent calls observe it (no per-loop wall is claimed
-  here); `new`/`make` use the ambient allocator for new storage
-  while dynamic-array growth and `delete` use the retained
-  `array.allocator`. Ownership retention is therefore specified,
-  not grouped as ambient.
-- **Kotlin**: context parameters declare bracketed
-  `context(name: Type)`, resolve by type, and error on two
-  matches at the same depth. Retained here only as the model
-  for the deferred Option A separate proposal, not as the
-  mechanism of this RFC.
-- **Scala** `given`/`using`: widely known for the matching
-  surface creating the community's "implicit hell" and the
-  `given` rework; this RFC's with-block-only supply and
-  exact-type matching respond directly to that history.
-- **Haskell** implicit parameters (`?x`): runtime dynamic
-  scoping, with the standing failure mode that a nearer local
-  may silently change which value a deep call resolves to; rule
-  supply-here-from-visible-binding-only responds to that mode.
-- **Zig**: explicit allocator passing by every signature; shows
-  the ergonomic cost of the status quo and why the roadmap asks
-  for implicit passing rather than the reverse.
-- **Go** `context.Context`: the mainstream method of the
-  explicit-transit pattern; threading by hand through every
-  layer is familiar pain that this RFC removes by declaration
-  rather than by a runtime data structure.
-- V itself: veb's checker-inserted `mut ctx Context`, plus the
-  three sibling passes that keep it alive, is working precedent
-  for the bookkeeping shape on the compiler side; the
-  `vlib/v/profiler` prototype is working precedent for the
-  allocator payload shape on the library side.
+- **Jai** passes an implicit context pointer with an allocator, a logger
+  and more; changes affect the code called from there. This RFC has the
+  same visible behavior, with a different transport.
+- **Odin** has an implicit `context` in every scope, which is passed by
+  pointer to procedures with the Odin calling convention. That convention
+  is a part of the procedure type, which V avoids. `new` and `make` use the
+  allocator of the context, while a dynamic array keeps its allocator for
+  growth and `delete`. V has the same rule for growth, but finds the owner
+  by address instead of storing it in the array.
+- **Kotlin** context parameters are declared, and resolved by type. See the
+  alternative above.
+- **Scala** implicits and **Haskell** implicit parameters show the risk of
+  searching for a value by type or name. Here there is no search: the set
+  of fields is fixed.
+- **Zig** passes allocators explicitly, which is what `@[allocator]` checks
+  in V, with less typing.
+- **Go** passes `context.Context` explicitly, as V's module `context` does.
 
 # Unresolved questions
 
-Please comment on these specifically:
-
-1. Block-supply spelling: `with expr { ... }` (recommended,
-   single evaluation with scoped restore) versus alternatives.
-2. `Context` fields: allocator, temp allocator, logger — what
-   else belongs in v1, and what stays out?
-3. `@[contextless]` spelling and its interaction with generics,
-   methods, closures, and function types.
-4. Interface-typed context fields: exact-type only or
-   interface satisfaction?
-5. Comptime reflection for the implicit context.
-6. FFI: `@[export]`ed functions are contextless by default or
-   take an explicit context positionally — which rule for v1?
-   Foreign callbacks observe a defined default context.
-7. `spawn` copy semantics and cancellation propagation.
-8. Memory-mode interaction: precise per-operation behavior
-   under GC / autofree / `-gc none`.
-9. Per-call override spelling (`f[allocator: v]`) and whether a
-   positional single-field form is allowed.
+1. The spelling of the block: `with expr { ... }` is proposed.
+2. The spelling of the per-call override: `f[allocator: v](...)` is
+   proposed, including its combination with generic arguments.
+3. Whether comptime reflection should show `@[contextless]` or the fields
+   of the context.
 
 # Future possibilities
 
-- Option A (declared typed implicit parameters) as a separate
-  RFC, if general typed implicits prove useful independently.
-- A canonical `Allocator` in `builtin`, promoted from the
-  in-tree shape and adopted by `dlmalloc`, `sokol`, and friends.
-- Per-test isolated allocators in the V test runner.
-- Comptime-driven allocator selection without runtime branching.
-- Cancellation propagation through spawned workers.
-- Two-region (general plus scratch temp arena) convention.
+- Retained growth for maps.
+- Allocators with user-defined functions.
+- An isolated allocator for each test in the V test runner.
+- More fields, if they are plain values that most programs need.
+- Typed implicit parameters, as a separate RFC.
