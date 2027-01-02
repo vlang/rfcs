@@ -5,60 +5,43 @@
 
 # Summary
 
-Let a V program describe a platform the compiler does not know and supply the
-code generation for it, without forking the compiler.
+Let a V project describe a platform the compiler does not know, and supply the code generation for
+it, without forking the compiler. There are three contracts, and each one is usable without the
+others:
 
-The proposal is three independent, versioned contracts that can be adopted
-separately:
+1. **A target manifest**: platform facts as JSON data (`-target <file>`).
+2. **A platform module**: V code that provides the runtime (`-platform <dir>`).
+3. **A backend**: an external program which receives the generated C (`-b ext:<command>`), or a V
+   module compiled into the compiler (`-backend-source <dir> -b <name>`).
 
-1. **A target manifest** - platform facts as data (OS, architecture, data
-   model, libc mode, entry point, linker script, file families, backend name).
-2. **A platform module** - program-included V code that provides the runtime
-   surface (`_start` or `main`, panic, allocation, syscalls, TLS, atomics).
-3. **A backend** - one of: the existing C backend used as an IR, an external
-   tool consuming a versioned IR over a small CLI protocol, or an in-process V
-   module registered in the on-demand compiler build that already exists for
-   non-C backends.
+# Status
 
-Freestanding is then a *profile* of a target (`libc: none`, a platform
-module, entry ownership, a linker script, no GC), not a separate mechanism.
+The first version of all three contracts has been in V master since 2026-12-26. It is
+experimental.
+
+| Contract | Pull requests | Documentation |
+| --- | --- | --- |
+| Target manifest | [#36407], [#36411] | [doc/targets.md] |
+| Platform module | [#36407], [#36411] | [doc/bare_metal.md] |
+| External backend | [#36407] | [doc/backends.md] |
+| In-process backend | [#36378], [#36366] | [doc/inprocess_backends.md] |
+
+The rest of this text describes what master does, unless it says otherwise. What is not
+implemented is listed in [Remaining work](#remaining-work).
 
 # Motivation
 
-Today, supporting a new platform means patching the compiler. The knowledge
-is spread over hardcoded tables and per-OS runtime directories: the target
-table in `vlib/v/pref/os_targets.v` (`known_arch_names`, `known_backend_suffixes`,
-`os_is_target_of`), the backend dispatch in `vlib/v/driver/driver.v`, the
-backend modules under `vlib/v/gen/`, and the per-OS bare runtime under
-`vlib/builtin/*_bare/`. `-freestanding` works only for the OS list compiled
-into the driver, and `-bare-builtin-dir` is accepted only together with
-`-freestanding` or `-syscalls`.
-
-The use cases this blocks:
-
-- **A board or chip.** A vendor or hobbyist wants V on a microcontroller with
-  its own startup, linker script and memory map. Related upstream work:
-  #33735 (Cortex-M startup) and #34320 (`_start` ownership).
-- **A new OS or RTOS.** A kernel or unikernel built with V, with its own
-  syscall ABI. Vinix is the existing proof that this is a real use case.
-- **A new ISA.** Research, teaching, or a vendor architecture where a
-  backend exists but the compiler cannot describe it.
-- **A backend experiment.** A student or researcher writes a code generator
-  and wants to plug it in without owning a compiler fork.
-- **Downstream products.** A company ships V with a private target; today
-  that is a permanent fork with permanent merge pain.
-
-The target platform is by definition unknown to the compiler, so no amount of
-hardcoding can cover it. The compiler needs a *stable extension surface*
-instead.
+Supporting a new platform meant patching tables and runtime directories inside the V repository:
+`vlib/v/pref/`, `vlib/v/driver/driver.v` and `vlib/builtin/*_bare/`. A board with its own startup
+code and memory map, a new OS or RTOS, a private target of a company, or a backend experiment each
+needed a compiler fork. No list inside the compiler can cover platforms that it has never heard
+of.
 
 # Guide-level explanation
 
-Three new concepts, each usable on its own:
+## A board
 
-## 1. Target manifest
-
-A JSON file that describes a platform:
+`boards/cortex_m7.target.json` describes the platform:
 
 ```json
 {
@@ -67,334 +50,240 @@ A JSON file that describes a platform:
   "os": "none",
   "family": "bare",
   "arch": "arm32",
-  "triple": "thumbv7em-none-eabi",
-  "aliases": ["cortex_m7"],
-  "data_model": { "pointer": 4, "long": 4, "int": 4, "char_signed": false },
-  "endian": "little",
-  "float_abi": "soft",
   "libc": "none",
   "threads": false,
-  "object_format": "elf",
-  "entry": "_start",
-  "linker_script": "boards/cortex_m7/link.ld",
-  "platform_dir": "boards/cortex_m7",
-  "backend": "c"
+  "entry": "Reset_Handler",
+  "linker_script": "cortex_m7/link.ld",
+  "platform_dir": "cortex_m7",
+  "defines": ["cortex_m7"]
 }
 ```
 
-Used as:
+Paths are relative to the directory of the manifest, here `boards/`. The platform module is in
+`boards/cortex_m7/`: V files in `module builtin` with the vector table, `Reset_Handler`, the
+output and exit hooks, and an allocator. `examples/bare_metal/cortex_m/` in the V repository is a
+complete one.
 
 ```sh
-v -target boards/cortex_m7.target.json src/main.v
-v -target boards/cortex_m7.target.json -dump-target src/main.v
+v -target boards/cortex_m7.target.json -dump-target
+v -target boards/cortex_m7.target.json -enable-globals -o firmware.c src/main.v
 ```
 
-`-dump-target` prints the resolved specification (manifest merged with
-command-line overrides and defaults) and exits. Unknown OS or architecture
-names are accepted only when a manifest supplies them; without one the
-existing refusal behavior is unchanged.
+`-dump-target` prints the manifest with its defaults filled in, and exits. `-enable-globals` is
+needed because this platform module declares `__global`s. To link the firmware, use
+`-o firmware.elf`, and pass the cross compiler with `-cc`, `-cflags` and `-ldflags`. Add
+`-target-libc-headers` if its toolchain has its own C headers, such as newlib.
 
-## 2. Platform module
+`-target` takes the path of a manifest file, not a triple as in clang or Zig. A target that the
+compiler knows needs no manifest: use `-os` and `-arch`.
 
-A directory of V files implementing a documented runtime trait. For a
-freestanding target this is the analogue of `vlib/builtin/linux_bare/`, but
-owned by the program:
-
-```
-boards/cortex_m7/
-  start.v          # _start or main, stack setup, call main
-  runtime.v        # panic, exit, TLS stubs
-  allocator.v      # alloc / free or a bump allocator
-  syscalls.v       # optional; empty for bare metal
-  atomics.c.v      # optional; C-level primitives
-```
-
-Selected with `-platform <dir>` (or the manifest's `platform_dir`). A contract
-test compiles a fixture that must define every symbol required for the declared
-libc mode, and the compiler reports each missing symbol by name.
-
-## 3. Backend
-
-Three ways to provide code generation, in increasing order of effort:
+## A backend
 
 ```sh
-v -target my.json -b c ...              # C as IR (today's backend)
-v -target my.json -b ext:./mybackend ... # external tool over a versioned IR
-v -target my.json -backend-source ./be  # in-process V module
+v -b ext:./mybackend -cc gcc main.v          # external program, receives C
+v -backend-source ./mybackend -b demo main.v # V module inside the compiler
 ```
-
-The external protocol is deliberately small: the compiler writes an IR file and
-a target JSON file into a temporary directory, runs the backend command with
-`--ir`, `--target`, `--emit`, `--out`, and validates the artifact it produces.
-Any language can implement it.
-
-The in-process registry is for backends that want the compiler's internal AST
-and SSA directly. It is compiled into an on-demand cached compiler, the same
-mechanism the compiler already uses to build non-C backends when requested.
-
-## Profiles
-
-`freestanding` is a named profile: `libc: none`, `gc: none`, platform module
-required, entry owned by the target, linker script expected, `threads: false`
-unless declared. A manifest can name a profile instead of spelling every field:
-
-```json
-{ "schema": 1, "name": "myboard", "profile": "freestanding", ... }
-```
-
-A target with `libc: "hosted"` needs no platform module and can reuse the host
-runtime, exactly as `-os cross` does today.
 
 # Reference-level explanation
 
-## Resolution order
+## Target manifest, schema 1
 
-One resolve step, in this order (later wins):
+`schema`, `name`, `os` and `arch` are required. These fields have an effect:
 
-1. Host defaults (`pref.host_target()`).
-2. Built-in target knowledge (`vlib/v/pref/os_targets.v`, unchanged).
-3. `v.mod` fields (`backend`, and new target fields).
-4. Target manifest from `-target`.
-5. Explicit CLI flags (`-os`, `-arch`, `-b`, `-cc`, `-freestanding`, ...).
+| Field | Default | Effect |
+| --- | --- | --- |
+| `schema` | - | Must be `1` |
+| `name` | - | Names the target in messages |
+| `os`, `arch` | - | The target; an unknown pair needs a platform module |
+| `data_model.pointer` | from `arch`, else host | Pointer size in bytes |
+| `endian` | from `arch`, else `little` | `little` or `big` |
+| `family` | `os` | For an unknown pair: `target.abi` of an in-process backend |
+| `object_format` | `elf` | For an unknown pair: `target.object_format` of the same |
+| `libc` | `hosted` | `none` selects the freestanding build, like `-freestanding` |
+| `threads` | `true` | `false` adds the define `no_threads`, and nothing else |
+| `entry` | linker's own | `-Wl,-e,<entry>` when linking |
+| `linker_script` | none | `-Wl,-T,<path>` when linking |
+| `platform_dir` | none | The platform module |
+| `preludes` | `[]` | V files parsed before the program |
+| `defines` | `[]` | Same as `-d` |
 
-An empty `-os`/`-arch` pair means host. An alias resolves to its canonical name.
-An unknown name is an error that lists the known names, unless a manifest
-supplied it. This mirrors the "one resolve step" discipline already discussed
-in #32356.
+`family` and `object_format` do not change the generated C. MSVC and external backends reject a
+manifest with `linker_script` or `entry`, when linking.
 
-## Manifest schema v1
+Master also accepts `backend`, `aliases`, `triple`, `float_abi`, `suffixes`, `data_model.long`,
+`data_model.int` and `data_model.char_signed`. `-dump-target` prints them, but they change nothing.
+They are not part of this design until the compiler applies them. `profile` is not part of it
+either: only its value `freestanding` has an effect, the same as the option `-freestanding`, and
+`libc: none` is the way to say this in a manifest.
 
-Required: `schema`, `name`, `os`, `arch`. Everything else has a default.
+Rules:
 
-| Field | Type | Default | Meaning |
-| --- | --- | --- | --- |
-| `schema` | int | - | Must be 1 for this RFC |
-| `name` | string | - | Unique target name |
-| `os` | string | - | OS name; may be unknown to the compiler |
-| `family` | string | `os` | `bare`, `unix`, `windows`, ... |
-| `arch` | string | host | Architecture name |
-| `triple` | string | derived | Canonical triple |
-| `aliases` | []string | `[]` | Accepted spellings |
-| `data_model` | object | host | `pointer`, `long`, `int`, `char_signed` |
-| `endian` | string | `little` | `little` or `big` |
-| `float_abi` | string | `hard` | `hard`, `soft`, `softfp` |
-| `libc` | string | `hosted` | `hosted`, `none`, `custom` |
-| `threads` | bool | `true` | Thread support |
-| `object_format` | string | `elf` | `elf`, `macho`, `coff`, `raw` |
-| `entry` | string | `main` | Entry symbol |
-| `linker_script` | string | `` | Path, relative to the manifest |
-| `platform_dir` | string | `` | Path, relative to the manifest |
-| `backend` | string | `c` | Backend name or `ext:<cmd>` |
-| `profile` | string | `` | Named preset, e.g. `freestanding` |
-| `preludes` | []string | `[]` | `-custom-prelude` entries |
-| `defines` | []string | `[]` | Additional `-d` values |
-| `suffixes` | []string | `[]` | File-suffix families claimed |
+- For an OS and architecture that the compiler knows, its own tables win. A manifest whose
+  `data_model.pointer` or `endian` disagrees with them is an error.
+- `-os` or `-arch` that disagrees with the manifest is an error, not an override.
+- `-platform` overrides `platform_dir`. Other options, such as `-d`, add to the manifest.
+- There are no target fields in `v.mod`. Its `backend` field selects one of the built-in backends,
+  and `-b` overrides it.
+- An unknown key is an error, so that a typo such as `linker_scrpt` is not silently lost. New keys
+  need a new `schema` number. Master still ignores unknown keys.
 
-Validation rules: unknown keys are errors in v1 (forward compatibility is
-handled by bumping `schema`); relative paths resolve against the manifest
-directory; a manifest may not override `vlib/` builtin files, only add.
+## Platform module
 
-## Source selection
+The module is a directory of V files compiled as part of `builtin`. It **replaces** the whole bare
+runtime of the OS (`vlib/builtin/linux_bare` and so on) and does not extend it. It needs a
+freestanding build: `libc: none` in the manifest, `-freestanding`, or `-syscalls`. A hosted
+manifest with a `platform_dir` is refused without one of these options.
 
-The existing file families (`.c.v`, `.js.v`, `.native.v`, `.wasm.v`,
-`_windows.c.v`, `_nix.c.v`, `_default.c.v`, `_d_flag.v`) stay. A manifest can
-claim a new family via `suffixes` (for example `.myboard.v`), and the platform
-directory is added as a source root. The selection order is: explicit input,
-platform module, backend family, OS family, generic.
+These are the hooks that `builtin` uses:
 
-## Platform contract
+| Hook | Purpose |
+| --- | --- |
+| `bare_print`, `bare_eprint` | Write to stdout and stderr |
+| `bare_panic`, `bare_backtrace` | Report a panic and stop; return a backtrace |
+| `__malloc`, `__malloc_align`, `__calloc`, `__free` | Allocation |
+| `__exit` | Terminate; exported as `exit` |
+| `malloc`, `realloc`, `free` | Allocation, called by their C names |
+| `memcpy`, `memmove`, `memset`, `memcmp`, `strlen` | C memory functions |
+| `getchar`, `vsprintf`, `vsnprintf`, `__qsort` | Rest of the C surface |
 
-The trait is defined as a list of required declarations per libc mode:
+`__qsort` is exported as `qsort`. The signatures are in [doc/bare_metal.md] and
+`vlib/builtin/linux_bare/libc_impl.v`. A program needs only the hooks that it reaches, and a C
+library linked into the image can supply the C functions.
 
-- `libc: none`: entry point (unless `entry` names a compiler-provided one),
-  `panic`, `exit`, allocation (`malloc`/`free` or opt-out with `-noalloc`),
-  `memcpy`/`memset`/`memmove`, `v_bare_tls_init` (may be a no-op), initializers
-  hook.
-- `libc: custom`: the same, minus the functions the custom libc provides,
-  declared by a `provides` list.
-- `libc: hosted`: nothing required; the module may override individual
-  functions.
+### Entry point
 
-Entry ownership follows #34320: the C generator owns `_start` when the target
-is freestanding, and a platform module can opt out (`v_bare_no_startup`) to
-provide its own, which is required for microcontrollers whose vector table
-points at `Reset_Handler`.
+Without a platform module, the C backend generates `_start` for the freestanding targets that it
+knows. This `_start` calls `v_bare_tls_init` and `v_bare_run_initializers` of the bare runtime,
+and then `main`.
 
-Compatibility: `-freestanding`, `-syscalls`, `-bare` and `-bare-builtin-dir`
-keep their current meaning. A target manifest with `profile: freestanding`
-sets the same internal defines. `-bare-builtin-dir` becomes a special case of
-`-platform` and keeps working.
+- `v_bare_custom_startup` turns off only the generation of `_start`. A platform module always sets
+  it: the module owns the entry, and does the setup itself. On Cortex-M the entry is a vector
+  table which points to `Reset_Handler`.
+- `v_bare_no_startup` is broader. It also excludes the runtime parts that assume a C process:
+  arguments, environment, TLS, initializers and thread startup.
 
-## Backend contract
+`-freestanding`, `-syscalls` and `-bare` keep their meaning. `-bare-builtin-dir` is the older
+spelling of `-platform`; the two cannot be combined.
 
-### C as IR
+## External backend
 
-The compiler generates C as today (`-o out.c`), then the program's command is
-invoked with `--c out.c --target target.json --emit object|exe --out result`.
-This works today with no new backend protocol and is the recommended first
-step for a new target.
-
-### External backend protocol
-
-IR v1 is a text format, line-oriented, with a versioned header:
+The C backend generates one C file, and the command replaces the C compiler step:
 
 ```
-v-ir 1
-target <name>
-module <name>
-fn <name>(<params>) <ret>
-  ...
+<command> --c <file> --cc <cc> --os <os> --arch <arch> --emit exe|object --out <path>
 ```
 
-Two IR levels are defined in v1:
+- `--cc` is the C compiler selected for this build.
+- `--emit object` is used for `-is_o` and for an output that ends with `.o`.
+- The command must exit with 0 and write one file to `--out`. The compiler checks that the file
+  exists and is not empty, and then moves it to the output path. It does not check the format of
+  the file.
+- Any other result is a compilation error with the name and output of the command.
+- The text after `ext:` is the path of one program. It is not a shell command and cannot contain
+  arguments.
 
-- `ssa` - the existing serialized SSA form, architecture-neutral.
-- `c` - generated C.
+`examples/backend/ext_c_backend.v` is a reference implementation.
 
-The compiler writes `input.ir` and `target.json` into a temp directory and runs:
+## In-process backend
 
-```
-<command> --ir input.ir --ir-level ssa --target target.json --emit object --out output.o
-```
+The interface is in `vlib/v/backend/backend.v`:
 
-The backend exits 0 and writes exactly one artifact of the requested kind.
-The compiler validates the artifact (existence, non-empty, object format by
-magic) before linking. Stderr is forwarded. A non-zero exit is a compilation
-error that names the backend and preserves its output.
-
-### In-process backend
-
-A V interface in a new `vlib/v/backend` module:
-
-```v
+```v ignore
 pub interface Backend {
-    name() string
-    supports(target pref.Target) bool
-    generate(ctx &Context) !Artifact
+	api_version() int
+	name() string
+	supports(target pref.Target) bool
+	generate(ctx &Context) !Artifact
 }
 ```
 
-Registration is a generated list, not runtime reflection: `-backend-source
-<dir>` adds the directory to an on-demand compiler build (the mechanism
-already used for non-C backends), and the build generates a registry file that
-imports the backend module and adds it to the list. The compiler cache key
-includes the backend source hash. The backend runs in the compiler process, so
-it is only enabled by the explicit flag.
+An `Artifact` is a path and a kind: `object`, `executable`, `assembly` or `c_source`. The
+read-only `Context` has `target`, `prefs`, `output_path`, `user_files` and `ast`: the checked and
+transformed flat AST, the same tree that the C generator receives. It is not SSA.
 
-## Security model
+The directory given to `-backend-source` holds a module named `backend`, which exports
+`pub fn new_backend() v.backend.Backend`. Both options are needed: `-backend-source` names the
+code and `-b` names the backend. The `v` command builds a compiler which contains the module,
+caches it by the hash of the sources, and runs it. A backend with another `api_version()` than the
+compiler is refused.
 
-A target manifest is data and cannot execute code. A platform module and a
-backend are code. The rules:
+The interface exposes the AST and the preferences of the compiler, which change often. So it has
+**no stability promise**: a backend belongs to one V version.
 
-- A backend or platform module from outside `vlib/` requires an explicit flag
-  (`-b ext:`, `-backend-source`, `-platform`).
-- No automatic download or execution from a manifest.
-- Paths in a manifest may not escape the manifest directory unless absolute
-  and explicitly allowed.
-- The compiler prints which program it is about to run under `-v`.
+## Security
 
-## Versioning
+- A manifest is data. It cannot name a program to run: the command of an external backend comes
+  only from `-b ext:` on the command line or in `VFLAGS`.
+- `-target` is the opt-in for the `platform_dir` and the `preludes` of the manifest, which are
+  code of the built program. Both stay inside the directory of the manifest.
+- Manifest paths that are absolute, or that leave this directory with `..`, are always rejected.
+  There is no option to allow them.
+- Backend code runs with the rights of the user. Only `-b ext:` and `-backend-source` start it.
+  There is no download and no sandbox.
 
-The manifest `schema`, the IR header `v-ir 1`, and the backend interface each
-carry a version. A mismatch is an error naming both versions. The contracts are
-experimental until the RFC is active and documented as stable in `doc/`.
+# Remaining work
 
-## Relationship to existing work
-
-- #32356 owns triples, toolchains and sysroots. This RFC consumes a toolchain
-  but does not select or download one.
-- #34320 owns `_start` generation. This RFC defines who provides the entry and
-  reuses that ownership rule.
-- #34479 (pure-V runtime) is the natural source of a libc-free runtime for
-  `libc: none` targets.
-- The existing `v.mod` `backend:` field is step 3 of the resolution order.
-
-## Test plan
-
-- Unit tests for manifest decode, validation and resolution.
-- Golden `-dump-target` outputs for built-in and custom targets.
-- A contract test for the platform trait, with a deliberately missing symbol.
-- A reference external backend (a small V program) run against a conformance
-  corpus: hello world, arithmetic, structs, arrays, strings.
-- A demo in-process backend that emits C, registered through
-  `-backend-source`.
-- A QEMU bare-metal example for the platform contract (Linux CI only).
-- Refusal tests: unknown target without manifest, bad schema, escaping path,
-  backend exit code, malformed artifact.
+1. **Report missing hooks.** This is the main item. A missing hook is found only by the C compiler
+   or the linker today. With a platform module, the compiler should report each V hook (`bare_*`,
+   `__*`) that the program reaches and the module does not define, with its name and signature. C
+   functions stay with the linker, because a C library can supply them.
+2. **Reject unknown manifest keys**, also inside `data_model`.
+3. **Apply or remove the fields without effect**, and remove `profile`. `libc: custom` is one of
+   them: it selects no runtime. `data_model` must also accept `pointer` alone; today `long` and
+   `int` are required beside it.
+4. **Forward native inputs to external backends.** The command does not receive the C sources,
+   objects and flags that the program or `vlib` adds with `#flag`. A plain hello world works, but
+   a program with string interpolation does not link with the reference backend, because the
+   garbage collector and the segfault handler of `builtin` are such inputs.
+5. **Correct the documentation.** [doc/backends.md] announces a `v-ir 1` format and
+   [doc/bare_metal.md] a `-noalloc` option and a `provides` list. None of them exist, and this
+   design does not include them.
 
 # Drawbacks
 
-- **Surface area.** Three contracts are three things to keep compatible. The
-  RFC mitigates this by versioning each one separately and keeping v1 small.
-- **Support burden.** Issues from unknown targets will be hard to reproduce.
-  The contract test and the resolved-spec dump are the debugging tools.
-- **Security.** Compiling program-supplied code into the compiler is a
-  supply-chain risk. It is opt-in, but users may not treat it that way.
-- **Fragmentation.** Private targets may not contribute fixes upstream.
-- **Incomplete ABI coverage.** The manifest describes widths, but calling
-  conventions, struct layout rules and atomics are deeper. v1 admits that the
-  C backend is the practical route for unusual ABIs.
+- Three contracts have to be kept working, and problems on private targets are hard to reproduce.
+  `-dump-target` and the report of missing hooks are the tools for this.
+- A manifest describes sizes, not calling conventions or struct layout. Unusual ABIs depend on the
+  C compiler of the target.
 
 # Rationale and alternatives
 
-- **Fork the compiler per target** (status quo): works, but every fork pays
-  the merge cost forever and cannot share fixes. Rejected as the only option,
-  kept as the escape hatch.
-- **Hardcode more targets upstream**: does not scale to long-tail hardware and
-  cannot cover private targets. Kept for popular targets.
-- **Only C as IR**: simplest, and recommended first, but a C-level backend
-  cannot reach the native backend work (SSA/MIR) or test machine-code ideas.
-  The external SSA level solves that with one more format.
-- **Dynamic library plugins**: the compiler is often built as a single
-  executable, ABI stability across V versions would be painful, and dlopen is
-  a bigger security surface than an explicit build. Deferred.
-- **Rust-style JSON target spec only** (no backend extensibility): solves
-  platform description but not the "include code that compiles it" half of the
-  request. Adopted as contract 1, extended with 2 and 3.
-- **One monolithic plugin API**: targets, runtime and codegen change at
-  different rates; coupling them forces every board port to own a backend.
-  Rejected in favor of three contracts.
+- **More targets in the compiler**: right for popular platforms, not for private and rare ones.
+- **Only C as the interface**: enough for a new platform with a C compiler, and the recommended
+  first step. It cannot serve a backend that needs the types and structure of the V program.
+  In-process backends cover that.
+- **Dynamic library plugins**: they need a stable ABI between the compiler and the plugin.
 
 # Prior art
 
-- **Rust**: JSON target specifications (`--target mytarget.json`), separate
-  codegen backends (`rustc_codegen_*`, `-Z codegen-backend`), and
-  `#![no_std]` with a `#[panic_handler]`. The closest overall model.
-- **LLVM**: `Target`/`TargetMachine` registration, and out-of-tree targets.
-- **GCC**: target backends in-tree, plugin hooks for extensions.
-- **Zig**: built-in target list, cross compilation by default, custom targets
-  via triples; the toolchain model is what #32356 pursues.
-- **Go**: new ports require compiler changes (`GOOS`/`GOARCH` families);
-  a counter-example for extensibility.
-- **TinyGo**: owns LLVM targets and board definitions as data.
-- **QBE**: a small documented IR, a good model for "backend as separate tool".
-- **Cranelift**: clean machine abstraction, useful for the in-process API.
-- **SDCC / vendor C toolchains**: long-tail microcontroller support done by
-  forking; shows the demand this RFC addresses.
-- **PlatformIO / Arduino cores**: board descriptions as data, which supports
-  the manifest-first ordering.
-- **Vinix**: an OS written in V, proof that libc-less and custom-ABI targets
-  are real.
+- **Rust** has the same three parts: target specifications in JSON, `#![no_std]` with a
+  `#[panic_handler]`, and `-Z codegen-backend`. The first and the last are unstable there too,
+  because they expose compiler internals.
+- **TinyGo** describes its boards and chips with JSON files, which name the linker script and
+  extra source files.
+- **Go** needs changes in its toolchain and runtime for each new port, as V did.
 
 # Unresolved questions
 
-- Manifest format: JSON now, TOML or a V struct later?
-- Which IR level ships first for external backends: C or SSA?
-- Is the in-process `Backend` interface public API, or internal until proven?
-- Naming: `-target` vs `-target-spec`, `-platform` vs extending
-  `-bare-builtin-dir`.
-- Where platform modules live: inside each project, or a registry in `vlib`?
-- How the manifest coordinates with #32356's toolchain selection.
-- How CI can test unknown hardware without emulators.
+- When do the manifest, the platform hooks and the external protocol become stable? Items 1 to 4
+  above have to be done first.
+- Which of the fields without effect are applied, and which are removed?
+- How does a manifest select a C toolchain and sysroot? [#32356] owns toolchains; today the user
+  passes `-cc`, `-cflags` and `-ldflags`.
+- Which boards are tested in CI? The Cortex-M examples run in QEMU, but need an ARM toolchain and
+  `qemu-system-arm`.
 
 # Future possibilities
 
-- A board/target registry analogous to a package registry, with manifests as
-  the package format.
-- Managed toolchain and sysroot resolution via #32356.
-- WASI and wasm target descriptions.
-- Sandboxing external backends (no network, restricted filesystem).
-- Debug information (DWARF) as a declared target capability.
-- Editor integration: `-dump-target --json` for tooling.
-- Moving the remaining hardcoded tables into manifests once the contracts
-  prove stable.
+- If a real backend needs it, pass the existing SSA text format (`vir 1`, `vlib/v/ssa/ir_spec.md`)
+  through the external protocol.
+
+[#36407]: https://github.com/vlang/v/pull/36407
+[#36411]: https://github.com/vlang/v/pull/36411
+[#36378]: https://github.com/vlang/v/pull/36378
+[#36366]: https://github.com/vlang/v/pull/36366
+[#32356]: https://github.com/vlang/v/issues/32356
+[doc/targets.md]: https://github.com/vlang/v/blob/master/doc/targets.md
+[doc/bare_metal.md]: https://github.com/vlang/v/blob/master/doc/bare_metal.md
+[doc/backends.md]: https://github.com/vlang/v/blob/master/doc/backends.md
+[doc/inprocess_backends.md]: https://github.com/vlang/v/blob/master/doc/inprocess_backends.md
